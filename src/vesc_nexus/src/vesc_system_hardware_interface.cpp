@@ -124,7 +124,7 @@ CallbackReturn VescSystemHardwareInterface::on_init(
     RCLCPP_INFO(logger(), "can_interface=%s control_mode=%s gear_ratio=%.3f min_duty=%.3f command_timeout=%.2fs",
                 can_name.c_str(), modeName(mode), gear_ratio, min_duty, command_timeout_);
 
-    can_ = std::make_unique<CanInterface>(can_name);
+    can_ = makeCanInterface(can_name);
     can_->setReceiveCallback([this](const can_frame& frame) {
       const uint8_t sender = vescIdFromCanId(frame.can_id);
       for (auto& handler : handlers_) {
@@ -232,6 +232,10 @@ CallbackReturn VescSystemHardwareInterface::on_error(const rclcpp_lifecycle::Sta
 
 void VescSystemHardwareInterface::stopAllMotors() {
   for (auto& handler : handlers_) handler->sendVelocity(0.0);
+}
+
+std::unique_ptr<CanInterface> VescSystemHardwareInterface::makeCanInterface(const std::string& name) {
+  return std::make_unique<CanInterface>(name);
 }
 
 // ─── Интерфейсы ─────────────────────────────────────────────────────────────

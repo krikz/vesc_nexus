@@ -1,0 +1,386 @@
+// Цикл ros2_control для VescSystemHardwareInterface на собранном ResourceManager — без SocketCAN и железа.
+//
+// Шина подменена (FakeCan): кадры, которые драйвер отправляет, записываются, телеметрию VESC тест подаёт сам.
+// Проверяется то, что раньше видели только на роботе: configure → activate, сотни циклов read()/write() без
+// исключений из set_state()/get_command(), команда скорости → кадр SET_DUTY с тем же duty, что у одиночного
+// VescHandler, телеметрия → состояния joint и battery/voltage, NaN → явный ноль, тишина после таймаута команд,
+// стоп при деактивации. Параметры — как у робота (rob_box_ros2_control.xacro, sim:=false).
+#include <gtest/gtest.h>
+
+#include <linux/can.h>
+
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <hardware_interface/component_parser.hpp>
+#include <hardware_interface/loaned_command_interface.hpp>
+#include <hardware_interface/loaned_state_interface.hpp>
+#include <hardware_interface/resource_manager.hpp>
+#include <hardware_interface/types/hardware_component_params.hpp>
+#include <hardware_interface/types/hardware_interface_return_values.hpp>
+#include <hardware_interface/types/lifecycle_state_names.hpp>
+#include <lifecycle_msgs/msg/state.hpp>
+#include <rclcpp/rclcpp.hpp>
+#include <rclcpp_lifecycle/state.hpp>
+
+#include "vesc_nexus/can_interface.hpp"
+#include "vesc_nexus/message_translator.hpp"
+#include "vesc_nexus/vesc_handler.hpp"
+#include "vesc_nexus/vesc_system_hardware_interface.hpp"
+
+namespace {
+
+using hardware_interface::return_type;
+
+constexpr char kComponent[] = "VescSystem";
+constexpr double kGearRatio = 2.87742;
+constexpr double kMinDuty = 0.05;
+constexpr double kMaxRps = 16.1772;
+constexpr int kPoles = 30;
+constexpr double kCommandTimeout = 0.2;  // с; у робота 0.5 (по умолчанию), здесь короче, чтобы тест шёл быстро
+constexpr int kCycles = 250;             // 5 с работы на 50 Гц
+
+// joint → VESC ID на шине, как в rob_box_ros2_control.xacro.
+const std::map<std::string, uint8_t> kJoints = {
+  {"left_front_wheel_joint", 49},
+  {"right_front_wheel_joint", 94},
+  {"left_rear_wheel_joint", 81},
+  {"right_rear_wheel_joint", 124},
+};
+
+std::string jointXml(const std::string& name, uint8_t can_id) {
+  return "<joint name=\"" + name + "\">"
+         "<command_interface name=\"velocity\"><param name=\"min\">-10</param><param name=\"max\">10</param>"
+         "</command_interface>"
+         "<state_interface name=\"velocity\"/><state_interface name=\"position\"/>"
+         "<param name=\"can_id\">" + std::to_string(can_id) + "</param>"
+         "<param name=\"poles\">" + std::to_string(kPoles) + "</param>"
+         "<param name=\"max_rps\">16.1772</param>"
+         "</joint>";
+}
+
+std::string robotUrdf() {
+  std::string urdf =
+    "<?xml version=\"1.0\"?><robot name=\"vesc_cycle_test\"><link name=\"base_link\"/>";
+  for (const auto& [joint, can_id] : kJoints) {
+    (void)can_id;
+    urdf += "<link name=\"" + joint + "_link\"/>"
+            "<joint name=\"" + joint + "\" type=\"continuous\"><parent link=\"base_link\"/>"
+            "<child link=\"" + joint + "_link\"/><axis xyz=\"0 1 0\"/></joint>";
+  }
+  urdf += "<ros2_control name=\"VescSystem\" type=\"system\"><hardware>"
+          "<plugin>vesc_nexus/VescSystemHardwareInterface</plugin>"
+          "<param name=\"can_interface\">can0</param>"
+          "<param name=\"gear_ratio\">2.87742</param>"
+          "<param name=\"min_duty\">0.05</param>"
+          "<param name=\"control_mode\">duty</param>"
+          "<param name=\"command_timeout\">" + std::to_string(kCommandTimeout) + "</param>"
+          "</hardware>";
+  for (const auto& [joint, can_id] : kJoints) urdf += jointXml(joint, can_id);
+  urdf += "</ros2_control></robot>";
+  return urdf;
+}
+
+// ─── Подменённая шина ───────────────────────────────────────────────────────
+
+struct FakeBus {
+  std::mutex mutex;
+  bool open{false};
+  int open_calls{0};
+  std::vector<can_frame> sent;
+  vesc_nexus::CanInterface::FrameCallback receive;
+
+  std::vector<can_frame> take() {
+    std::lock_guard<std::mutex> lock(mutex);
+    std::vector<can_frame> frames;
+    frames.swap(sent);
+    return frames;
+  }
+};
+
+class FakeCan : public vesc_nexus::CanInterface {
+public:
+  FakeCan(const std::string& name, std::shared_ptr<FakeBus> bus) : CanInterface(name), bus_(std::move(bus)) {}
+
+  bool open() override {
+    std::lock_guard<std::mutex> lock(bus_->mutex);
+    bus_->open = true;
+    ++bus_->open_calls;
+    return true;
+  }
+  void close() override {
+    std::lock_guard<std::mutex> lock(bus_->mutex);
+    bus_->open = false;
+  }
+  bool sendFrame(const can_frame& frame) override {
+    std::lock_guard<std::mutex> lock(bus_->mutex);
+    if (!bus_->open) return false;
+    bus_->sent.push_back(frame);
+    return true;
+  }
+  void setReceiveCallback(FrameCallback callback) override { bus_->receive = std::move(callback); }
+  bool isOpen() const override { return bus_->open; }
+
+private:
+  std::shared_ptr<FakeBus> bus_;
+};
+
+class TestableVesc : public vesc_nexus::VescSystemHardwareInterface {
+public:
+  explicit TestableVesc(std::shared_ptr<FakeBus> bus) : bus_(std::move(bus)) {}
+
+protected:
+  std::unique_ptr<vesc_nexus::CanInterface> makeCanInterface(const std::string& name) override {
+    return std::make_unique<FakeCan>(name, bus_);
+  }
+
+private:
+  std::shared_ptr<FakeBus> bus_;
+};
+
+// ─── Кадры VESC ─────────────────────────────────────────────────────────────
+
+int32_t int32Of(const can_frame& frame) {
+  return static_cast<int32_t>((static_cast<uint32_t>(frame.data[0]) << 24) |
+                              (static_cast<uint32_t>(frame.data[1]) << 16) |
+                              (static_cast<uint32_t>(frame.data[2]) << 8) | static_cast<uint32_t>(frame.data[3]));
+}
+
+can_frame statusFrame(uint8_t vesc_id, int32_t erpm, int16_t current_x10) {
+  can_frame frame{};
+  frame.can_id = ((static_cast<canid_t>(vesc_nexus::CAN_PACKET_STATUS) << 8) | vesc_id) | CAN_EFF_FLAG;
+  frame.can_dlc = 8;
+  const auto e = static_cast<uint32_t>(erpm);
+  const auto c = static_cast<uint16_t>(current_x10);
+  frame.data[0] = (e >> 24) & 0xFF;
+  frame.data[1] = (e >> 16) & 0xFF;
+  frame.data[2] = (e >> 8) & 0xFF;
+  frame.data[3] = e & 0xFF;
+  frame.data[4] = (c >> 8) & 0xFF;
+  frame.data[5] = c & 0xFF;
+  return frame;
+}
+
+can_frame status5Frame(uint8_t vesc_id, int16_t voltage_x10) {
+  can_frame frame{};
+  frame.can_id = ((static_cast<canid_t>(vesc_nexus::CAN_PACKET_STATUS_5) << 8) | vesc_id) | CAN_EFF_FLAG;
+  frame.can_dlc = 8;
+  const auto v = static_cast<uint16_t>(voltage_x10);
+  frame.data[4] = (v >> 8) & 0xFF;
+  frame.data[5] = v & 0xFF;
+  return frame;
+}
+
+/// Тот кадр SET_DUTY, который для этой скорости отправил бы одиночный VescHandler с параметрами робота.
+can_frame expectedDutyFrame(uint8_t vesc_id, double wheel_rad_s) {
+  vesc_nexus::VescHandler handler(vesc_id, "reference", kPoles);
+  handler.setControlMode(vesc_nexus::ControlMode::DUTY);
+  handler.setGearRatio(kGearRatio);
+  handler.setMaxRps(kMaxRps);
+  handler.setMinDuty(kMinDuty);
+  can_frame sent{};
+  handler.setSendFrameFunc([&sent](const can_frame& frame) {
+    sent = frame;
+    return true;
+  });
+  handler.sendVelocity(wheel_rad_s);
+  return sent;
+}
+
+/// Скорость колеса, которую одиночный VescHandler выведет из того же STATUS.
+double expectedVelocity(uint8_t vesc_id, int32_t erpm) {
+  vesc_nexus::VescHandler handler(vesc_id, "reference", kPoles);
+  handler.setGearRatio(kGearRatio);
+  handler.processCanFrame(statusFrame(vesc_id, erpm, 0));
+  return handler.getVelocityRadPerSec();
+}
+
+std::map<uint8_t, can_frame> byVesc(const std::vector<can_frame>& frames) {
+  std::map<uint8_t, can_frame> last;
+  for (const auto& frame : frames) last[vesc_nexus::vescIdFromCanId(frame.can_id)] = frame;
+  return last;
+}
+
+// ─── Стенд ──────────────────────────────────────────────────────────────────
+
+class VescSystemCycle : public ::testing::Test {
+protected:
+  static void SetUpTestSuite() { rclcpp::init(0, nullptr); }
+  static void TearDownTestSuite() { rclcpp::shutdown(); }
+
+  void SetUp() override {
+    bus_ = std::make_shared<FakeBus>();
+    clock_ = std::make_shared<rclcpp::Clock>(RCL_ROS_TIME);
+    rm_ = std::make_unique<hardware_interface::ResourceManager>(clock_, rclcpp::get_logger("vesc_cycle_test"));
+
+    const auto infos = hardware_interface::parse_control_resources_from_urdf(robotUrdf());
+    ASSERT_EQ(infos.size(), 1u);
+    hardware_interface::HardwareComponentParams params;
+    params.hardware_info = infos[0];
+    params.clock = clock_;
+    params.logger = rclcpp::get_logger(kComponent);
+    rm_->import_component(std::make_unique<TestableVesc>(bus_), params);
+  }
+
+  return_type setState(uint8_t id, const std::string& label) {
+    rclcpp_lifecycle::State state(id, label);
+    return rm_->set_component_state(kComponent, state);
+  }
+
+  void activate() {
+    ASSERT_EQ(setState(lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE,
+                       hardware_interface::lifecycle_state_names::ACTIVE),
+              return_type::OK);
+    for (const auto& [joint, can_id] : kJoints) {
+      (void)can_id;
+      commands_.emplace(joint, rm_->claim_command_interface(joint + "/velocity"));
+    }
+  }
+
+  void setCommand(const std::string& joint, double value) {
+    ASSERT_TRUE(commands_.at(joint).set_value(value));
+  }
+
+  void setAll(double value) {
+    for (const auto& [joint, can_id] : kJoints) {
+      (void)can_id;
+      setCommand(joint, value);
+    }
+  }
+
+  /// Один цикл controller_manager: read(), затем write(). Ни один не должен вернуть ошибку.
+  void cycle() {
+    const auto period = rclcpp::Duration::from_seconds(0.02);
+    const auto read = rm_->read(clock_->now(), period);
+    ASSERT_EQ(read.result, return_type::OK) << "read() failed: " << read.failed_hardware_names.size();
+    const auto write = rm_->write(clock_->now(), period);
+    ASSERT_EQ(write.result, return_type::OK) << "write() failed: " << write.failed_hardware_names.size();
+  }
+
+  double state(const std::string& name) {
+    auto loaned = rm_->claim_state_interface(name);
+    const auto value = loaned.get_optional<double>();
+    EXPECT_TRUE(value.has_value()) << name;
+    return value.value_or(std::numeric_limits<double>::quiet_NaN());
+  }
+
+  std::shared_ptr<FakeBus> bus_;
+  rclcpp::Clock::SharedPtr clock_;
+  std::unique_ptr<hardware_interface::ResourceManager> rm_;
+  std::map<std::string, hardware_interface::LoanedCommandInterface> commands_;
+};
+
+TEST_F(VescSystemCycle, InterfacesAreTheSameAsBeforeTheLyricalPort) {
+  for (const auto& [joint, can_id] : kJoints) {
+    (void)can_id;
+    EXPECT_TRUE(rm_->command_interface_exists(joint + "/velocity")) << joint;
+    for (const char* name : {"position", "velocity", "effort"}) {
+      EXPECT_TRUE(rm_->state_interface_exists(joint + "/" + name)) << joint << "/" << name;
+    }
+  }
+  EXPECT_TRUE(rm_->state_interface_exists(vesc_nexus::VescSystemHardwareInterface::kBatteryVoltageInterface));
+}
+
+TEST_F(VescSystemCycle, VelocityCommandReachesTheBusAsTheSameDutyFrameEveryCycle) {
+  activate();
+  ASSERT_TRUE(bus_->open);
+  bus_->take();
+
+  setAll(2.0);
+  for (int i = 0; i < kCycles; ++i) {
+    cycle();
+    const auto frames = bus_->take();
+    ASSERT_EQ(frames.size(), kJoints.size()) << "cycle " << i;
+    for (const auto& [joint, can_id] : kJoints) {
+      const auto sent = byVesc(frames);
+      ASSERT_EQ(sent.count(can_id), 1u) << joint;
+      const auto expected = expectedDutyFrame(can_id, 2.0);
+      EXPECT_EQ(sent.at(can_id).can_id, expected.can_id) << joint;
+      EXPECT_EQ(vesc_nexus::packetIdFromCanId(sent.at(can_id).can_id), vesc_nexus::CAN_PACKET_SET_DUTY) << joint;
+      EXPECT_EQ(int32Of(sent.at(can_id)), int32Of(expected)) << joint;
+      EXPECT_GT(int32Of(sent.at(can_id)), 0) << joint;
+    }
+  }
+}
+
+TEST_F(VescSystemCycle, TelemetryBecomesJointStatesAndBatteryVoltage) {
+  activate();
+  setAll(0.0);
+  int16_t voltage_x10 = 252;
+  for (const auto& [joint, can_id] : kJoints) {
+    (void)joint;
+    bus_->receive(statusFrame(can_id, 1500, 25));       // 1500 ERPM, 2.5 А
+    bus_->receive(status5Frame(can_id, voltage_x10--));  // 25.2, 25.1, 25.0, 24.9 В
+  }
+  cycle();
+  for (const auto& [joint, can_id] : kJoints) {
+    EXPECT_NEAR(state(joint + "/velocity"), expectedVelocity(can_id, 1500), 1e-9) << joint;
+    EXPECT_GT(state(joint + "/velocity"), 0.0) << joint;
+    EXPECT_DOUBLE_EQ(state(joint + "/effort"), 2.5) << joint;
+    EXPECT_TRUE(std::isfinite(state(joint + "/position"))) << joint;
+  }
+  // battery/voltage — минимум по VESC, приславшим STATUS_5.
+  EXPECT_NEAR(state(vesc_nexus::VescSystemHardwareInterface::kBatteryVoltageInterface), 24.9, 1e-9);
+}
+
+TEST_F(VescSystemCycle, NonFiniteCommandIsSentAsZeroAndResetInTheInterface) {
+  activate();
+  setAll(2.0);
+  cycle();
+  bus_->take();
+
+  const std::string joint = "left_front_wheel_joint";
+  setCommand(joint, std::numeric_limits<double>::quiet_NaN());
+  cycle();
+  const auto sent = byVesc(bus_->take());
+  ASSERT_EQ(sent.count(kJoints.at(joint)), 1u);
+  EXPECT_EQ(int32Of(sent.at(kJoints.at(joint))), 0) << "NaN должен уйти явным нулём";
+  const auto command = commands_.at(joint).get_optional<double>();
+  ASSERT_TRUE(command.has_value());
+  EXPECT_EQ(command.value(), 0.0);
+  // Остальные колёса команду сохранили.
+  EXPECT_GT(int32Of(sent.at(kJoints.at("right_rear_wheel_joint"))), 0);
+}
+
+TEST_F(VescSystemCycle, ZeroCommandsGoQuietAfterTheCommandTimeout) {
+  activate();
+  setAll(2.0);
+  cycle();
+  setAll(0.0);
+  bus_->take();
+
+  // Сразу после остановки — явные нули, пока не истёк таймаут команд.
+  cycle();
+  auto frames = bus_->take();
+  ASSERT_EQ(frames.size(), kJoints.size());
+  for (const auto& frame : frames) EXPECT_EQ(int32Of(frame), 0);
+
+  std::this_thread::sleep_for(std::chrono::duration<double>(kCommandTimeout + 0.1));
+  for (int i = 0; i < 5; ++i) cycle();
+  EXPECT_TRUE(bus_->take().empty()) << "после таймаута команд на шину ничего не уходит, VESC отпускает мотор";
+}
+
+TEST_F(VescSystemCycle, DeactivationStopsEveryMotor) {
+  activate();
+  setAll(2.0);
+  cycle();
+  bus_->take();
+
+  ASSERT_EQ(setState(lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE,
+                     hardware_interface::lifecycle_state_names::INACTIVE),
+            return_type::OK);
+  const auto sent = byVesc(bus_->take());
+  ASSERT_EQ(sent.size(), kJoints.size());
+  for (const auto& [id, frame] : sent) EXPECT_EQ(int32Of(frame), 0) << "VESC " << int(id);
+}
+
+}  // namespace
