@@ -71,6 +71,22 @@ void warnIgnored(const Params& params, const std::string& scope, std::initialize
   }
 }
 
+/// Есть ли в списке интерфейсов URDF интерфейс с таким именем.
+bool declares(const std::vector<hardware_interface::InterfaceInfo>& interfaces, const std::string& name) {
+  return std::any_of(interfaces.begin(), interfaces.end(),
+                     [&name](const hardware_interface::InterfaceInfo& item) { return item.name == name; });
+}
+
+/// Описание интерфейса double, которого нет в URDF; начальное значение 0, как у буферов прежней версии.
+hardware_interface::InterfaceInfo doubleInterface(const std::string& name) {
+  hardware_interface::InterfaceInfo info;
+  info.name = name;
+  info.data_type = "double";
+  info.initial_value = "0.0";
+  info.size = 1;
+  return info;
+}
+
 }  // namespace
 
 // ─── Жизненный цикл ─────────────────────────────────────────────────────────
@@ -127,11 +143,20 @@ CallbackReturn VescSystemHardwareInterface::on_init(
     hw_efforts_.assign(n, 0.0);
     cmd_velocities_.assign(n, 0.0);
     last_nonzero_cmd_time_.assign(n, rclcpp::Time(0, 0, RCL_ROS_TIME));
+    position_interfaces_.clear();
+    velocity_interfaces_.clear();
+    effort_interfaces_.clear();
+    command_interfaces_.clear();
 
     for (const auto& joint : info.joints) {
       const Params& jp = joint.parameters;
       const std::string jscope = "joint " + joint.name;
       warnIgnored(jp, jscope, {"min_erpm", "wheel_radius"});
+
+      position_interfaces_.push_back(joint.name + "/" + hardware_interface::HW_IF_POSITION);
+      velocity_interfaces_.push_back(joint.name + "/" + hardware_interface::HW_IF_VELOCITY);
+      effort_interfaces_.push_back(joint.name + "/" + hardware_interface::HW_IF_EFFORT);
+      command_interfaces_.push_back(joint.name + "/" + hardware_interface::HW_IF_VELOCITY);
 
       const int can_id = toInt(require(jp, "can_id", jscope), "can_id", jscope);
       if (can_id < 0 || can_id > 254) fail(jscope, "can_id", "must be in [0, 254]");
@@ -179,6 +204,7 @@ CallbackReturn VescSystemHardwareInterface::on_cleanup(const rclcpp_lifecycle::S
 
 CallbackReturn VescSystemHardwareInterface::on_activate(const rclcpp_lifecycle::State&) {
   std::fill(cmd_velocities_.begin(), cmd_velocities_.end(), 0.0);
+  for (const auto& name : command_interfaces_) set_command(name, 0.0);
   std::fill(last_nonzero_cmd_time_.begin(), last_nonzero_cmd_time_.end(), rclcpp::Time(0, 0, RCL_ROS_TIME));
   motors_relaxed_ = false;
   RCLCPP_INFO(logger(), "Activated: %zu VESC on %s", handlers_.size(), can_->name().c_str());
@@ -210,24 +236,30 @@ void VescSystemHardwareInterface::stopAllMotors() {
 
 // ─── Интерфейсы ─────────────────────────────────────────────────────────────
 
-std::vector<hardware_interface::StateInterface> VescSystemHardwareInterface::export_state_interfaces() {
-  std::vector<hardware_interface::StateInterface> interfaces;
-  for (size_t i = 0; i < handlers_.size(); ++i) {
-    const std::string& joint = get_hardware_info().joints[i].name;
-    interfaces.emplace_back(joint, hardware_interface::HW_IF_POSITION, &hw_positions_[i]);
-    interfaces.emplace_back(joint, hardware_interface::HW_IF_VELOCITY, &hw_velocities_[i]);
-    interfaces.emplace_back(joint, hardware_interface::HW_IF_EFFORT, &hw_efforts_[i]);
+// Набор интерфейсов тот же, что у прежней версии: на каждый joint position, velocity, effort (состояние)
+// и velocity (команда), плюс battery/voltage. Объявленные в URDF создаёт ros2_control, остальные — здесь.
+std::vector<hardware_interface::InterfaceDescription>
+VescSystemHardwareInterface::export_unlisted_state_interface_descriptions() {
+  std::vector<hardware_interface::InterfaceDescription> unlisted;
+  for (const auto& joint : get_hardware_info().joints) {
+    for (const char* name :
+         {hardware_interface::HW_IF_POSITION, hardware_interface::HW_IF_VELOCITY, hardware_interface::HW_IF_EFFORT}) {
+      if (!declares(joint.state_interfaces, name)) unlisted.emplace_back(joint.name, doubleInterface(name));
+    }
   }
-  interfaces.emplace_back("battery", "voltage", &hw_battery_voltage_);
-  return interfaces;
+  unlisted.emplace_back("battery", doubleInterface("voltage"));
+  return unlisted;
 }
 
-std::vector<hardware_interface::CommandInterface> VescSystemHardwareInterface::export_command_interfaces() {
-  std::vector<hardware_interface::CommandInterface> interfaces;
-  for (size_t i = 0; i < handlers_.size(); ++i) {
-    interfaces.emplace_back(get_hardware_info().joints[i].name, hardware_interface::HW_IF_VELOCITY, &cmd_velocities_[i]);
+std::vector<hardware_interface::InterfaceDescription>
+VescSystemHardwareInterface::export_unlisted_command_interface_descriptions() {
+  std::vector<hardware_interface::InterfaceDescription> unlisted;
+  for (const auto& joint : get_hardware_info().joints) {
+    if (!declares(joint.command_interfaces, hardware_interface::HW_IF_VELOCITY)) {
+      unlisted.emplace_back(joint.name, doubleInterface(hardware_interface::HW_IF_VELOCITY));
+    }
   }
-  return interfaces;
+  return unlisted;
 }
 
 // ─── Цикл управления ────────────────────────────────────────────────────────
@@ -249,6 +281,13 @@ return_type VescSystemHardwareInterface::read(const rclcpp::Time&, const rclcpp:
 
   // Нули — это VESC, которые ещё не прислали STATUS_5; пока никто не прислал, держим прошлое значение.
   if (std::isfinite(min_voltage)) hw_battery_voltage_ = min_voltage;
+
+  for (size_t i = 0; i < handlers_.size(); ++i) {
+    set_state(position_interfaces_[i], hw_positions_[i]);
+    set_state(velocity_interfaces_[i], hw_velocities_[i]);
+    set_state(effort_interfaces_[i], hw_efforts_[i]);
+  }
+  set_state(std::string(kBatteryVoltageInterface), hw_battery_voltage_);
   return return_type::OK;
 }
 
@@ -257,10 +296,12 @@ return_type VescSystemHardwareInterface::write(const rclcpp::Time& time, const r
 
   for (size_t i = 0; i < handlers_.size(); ++i) {
     double& cmd = cmd_velocities_[i];
+    cmd = get_command(command_interfaces_[i]);
     if (!std::isfinite(cmd)) {
       RCLCPP_ERROR_ONCE(logger(), "[%s] non-finite velocity command, treating as zero",
                         handlers_[i]->getLabel().c_str());
       cmd = 0.0;
+      set_command(command_interfaces_[i], 0.0);
     }
 
     if (std::abs(cmd) > kZeroVelocityThreshold) {
