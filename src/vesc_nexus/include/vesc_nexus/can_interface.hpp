@@ -1,4 +1,5 @@
 // Обёртка над SocketCAN: один RAW-сокет, фоновый поток приёма, потокобезопасная отправка.
+// Методы виртуальные: тест цикла ros2_control (test/test_system_cycle.cpp) подменяет шину без SocketCAN.
 #pragma once
 
 #include <linux/can.h>
@@ -16,24 +17,24 @@ public:
   using FrameCallback = std::function<void(const can_frame&)>;
 
   explicit CanInterface(std::string interface_name);
-  ~CanInterface();
+  virtual ~CanInterface();
 
   CanInterface(const CanInterface&) = delete;
   CanInterface& operator=(const CanInterface&) = delete;
 
   /// Открыть сокет и запустить поток приёма. Повторный вызов на открытом интерфейсе — no-op, true.
-  bool open();
+  virtual bool open();
 
   /// Остановить поток приёма и закрыть сокет. Безопасно вызывать повторно.
-  void close();
+  virtual void close();
 
   /// Отправить фрейм. false — интерфейс закрыт или write() не удался (ошибка логируется с троттлингом).
-  bool sendFrame(const can_frame& frame);
+  virtual bool sendFrame(const can_frame& frame);
 
   /// Колбэк вызывается из потока приёма. Устанавливать до open().
-  void setReceiveCallback(FrameCallback callback);
+  virtual void setReceiveCallback(FrameCallback callback);
 
-  bool isOpen() const { return running_; }
+  virtual bool isOpen() const { return running_; }
   const std::string& name() const { return interface_name_; }
 
 private:

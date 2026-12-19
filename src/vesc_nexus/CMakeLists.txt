@@ -60,6 +60,16 @@ if(BUILD_TESTING)
 
   ament_add_gtest(test_vesc_handler test/test_vesc_handler.cpp)
   target_link_libraries(test_vesc_handler vesc_hardware_interface)
+
+  # Цикл ros2_control на собранном ResourceManager с подменённой шиной: configure → activate, read()/write(),
+  # команда → кадр CAN, телеметрия → состояния, NaN → 0, таймаут команд, стоп при деактивации.
+  ament_add_gtest(test_system_cycle test/test_system_cycle.cpp TIMEOUT 120)
+  target_link_libraries(test_system_cycle
+    vesc_hardware_interface
+    hardware_interface::hardware_interface
+    rclcpp::rclcpp
+    rclcpp_lifecycle::rclcpp_lifecycle
+  )
 endif()
 
 ament_export_include_directories(include)

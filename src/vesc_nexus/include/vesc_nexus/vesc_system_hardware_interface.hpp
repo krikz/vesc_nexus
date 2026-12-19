@@ -40,6 +40,11 @@ public:
   /// Имя интерфейса напряжения батареи (минимум по VESC, В).
   static constexpr const char* kBatteryVoltageInterface = "battery/voltage";
 
+protected:
+  /// Создать интерфейс шины по имени из URDF (параметр can_interface). Тест цикла подменяет шину,
+  /// чтобы гонять configure → activate → read()/write() без SocketCAN и железа.
+  virtual std::unique_ptr<CanInterface> makeCanInterface(const std::string& name);
+
 private:
   void stopAllMotors();
 
