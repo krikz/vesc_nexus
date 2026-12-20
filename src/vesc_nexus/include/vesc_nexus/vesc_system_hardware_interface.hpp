@@ -1,7 +1,9 @@
 // ros2_control SystemInterface для привода на VESC по CAN.
 #pragma once
 
+#include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -47,6 +49,8 @@ protected:
 
 private:
   void stopAllMotors();
+  /// Команда на joint i была ненулевой меньше command_timeout_ назад по часам write().
+  bool commandedRecently(std::size_t i, const rclcpp::Time& now) const;
 
   std::unique_ptr<CanInterface> can_;
   std::vector<std::unique_ptr<VescHandler>> handlers_;
@@ -66,7 +70,9 @@ private:
   double hw_battery_voltage_{0.0};      // минимальное ненулевое напряжение среди VESC, В
 
   // Таймаут команд: после command_timeout_ секунд нулевых команд фреймы не отправляются, мотор расслабляется.
-  std::vector<rclcpp::Time> last_nonzero_cmd_time_;
+  // Время берётся только из аргумента write(): тип часов задаёт controller_manager (Humble — ROS-время, ros2_control 6
+  // в Lyrical — steady). Пусто — ненулевой команды ещё не было.
+  std::vector<std::optional<rclcpp::Time>> last_nonzero_cmd_time_;
   double command_timeout_{0.5};
   bool motors_relaxed_{false};
 };

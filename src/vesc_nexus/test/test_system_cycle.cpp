@@ -217,9 +217,12 @@ protected:
   static void SetUpTestSuite() { rclcpp::init(0, nullptr); }
   static void TearDownTestSuite() { rclcpp::shutdown(); }
 
+  /// Часы менеджера: ROS-время, как в Humble; наследник ниже — steady, как controller_manager ros2_control 6.
+  virtual rcl_clock_type_t clockType() const { return RCL_ROS_TIME; }
+
   void SetUp() override {
     bus_ = std::make_shared<FakeBus>();
-    clock_ = std::make_shared<rclcpp::Clock>(RCL_ROS_TIME);
+    clock_ = std::make_shared<rclcpp::Clock>(clockType());
     rm_ = std::make_unique<hardware_interface::ResourceManager>(clock_, rclcpp::get_logger("vesc_cycle_test"));
 
     const auto infos = hardware_interface::parse_control_resources_from_urdf(robotUrdf());
@@ -381,6 +384,39 @@ TEST_F(VescSystemCycle, DeactivationStopsEveryMotor) {
   const auto sent = byVesc(bus_->take());
   ASSERT_EQ(sent.size(), kJoints.size());
   for (const auto& [id, frame] : sent) EXPECT_EQ(int32Of(frame), 0) << "VESC " << int(id);
+}
+
+// controller_manager ros2_control 6 (Lyrical) ведёт цикл по steady-часам («Using Steady (Monotonic) clock for triggering
+// controller manager cycles»): и ResourceManager, и время в read()/write() — steady. На роботе 20.12.2026 первый же
+// write() бросил «can't subtract times with different time sources [3 != 1]»: время последней команды хранилось в
+// ROS-часах. Железо ушло в ошибку и закрыло CAN, joint_state_broadcaster не активировался, колёсной одометрии не было.
+class VescSystemCycleSteady : public VescSystemCycle {
+protected:
+  rcl_clock_type_t clockType() const override { return RCL_STEADY_TIME; }
+};
+
+TEST_F(VescSystemCycleSteady, SteadyClockOfTheLyricalControllerManagerKeepsTheCycleAlive) {
+  activate();
+  bus_->take();
+
+  // Нулевые команды с самого старта: ни исключения, ни кадров.
+  for (int i = 0; i < 5; ++i) cycle();
+  EXPECT_TRUE(bus_->take().empty());
+
+  setAll(2.0);
+  for (int i = 0; i < 10; ++i) cycle();
+  EXPECT_EQ(byVesc(bus_->take()).size(), kJoints.size());
+
+  // Остановка: явные нули до таймаута команд, потом тишина — как и на ROS-часах.
+  setAll(0.0);
+  cycle();
+  const auto frames = bus_->take();
+  ASSERT_EQ(frames.size(), kJoints.size());
+  for (const auto& frame : frames) EXPECT_EQ(int32Of(frame), 0);
+  std::this_thread::sleep_for(std::chrono::duration<double>(kCommandTimeout + 0.1));
+  for (int i = 0; i < 5; ++i) cycle();
+  EXPECT_TRUE(bus_->take().empty());
+  EXPECT_TRUE(bus_->open) << "write() не должен уводить железо в ошибку и закрывать CAN";
 }
 
 }  // namespace
