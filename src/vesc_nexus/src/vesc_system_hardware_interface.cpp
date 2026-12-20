@@ -142,7 +142,7 @@ CallbackReturn VescSystemHardwareInterface::on_init(
     hw_velocities_.assign(n, 0.0);
     hw_efforts_.assign(n, 0.0);
     cmd_velocities_.assign(n, 0.0);
-    last_nonzero_cmd_time_.assign(n, rclcpp::Time(0, 0, RCL_ROS_TIME));
+    last_nonzero_cmd_time_.assign(n, std::nullopt);
     position_interfaces_.clear();
     velocity_interfaces_.clear();
     effort_interfaces_.clear();
@@ -205,7 +205,7 @@ CallbackReturn VescSystemHardwareInterface::on_cleanup(const rclcpp_lifecycle::S
 CallbackReturn VescSystemHardwareInterface::on_activate(const rclcpp_lifecycle::State&) {
   std::fill(cmd_velocities_.begin(), cmd_velocities_.end(), 0.0);
   for (const auto& name : command_interfaces_) set_command(name, 0.0);
-  std::fill(last_nonzero_cmd_time_.begin(), last_nonzero_cmd_time_.end(), rclcpp::Time(0, 0, RCL_ROS_TIME));
+  std::fill(last_nonzero_cmd_time_.begin(), last_nonzero_cmd_time_.end(), std::nullopt);
   motors_relaxed_ = false;
   RCLCPP_INFO(logger(), "Activated: %zu VESC on %s", handlers_.size(), can_->name().c_str());
   return CallbackReturn::SUCCESS;
@@ -232,6 +232,15 @@ CallbackReturn VescSystemHardwareInterface::on_error(const rclcpp_lifecycle::Sta
 
 void VescSystemHardwareInterface::stopAllMotors() {
   for (auto& handler : handlers_) handler->sendVelocity(0.0);
+}
+
+bool VescSystemHardwareInterface::commandedRecently(std::size_t i, const rclcpp::Time& now) const {
+  const auto& last = last_nonzero_cmd_time_[i];
+  // rclcpp::Time бросает std::runtime_error при вычитании времени других часов (так и упал первый write() на Lyrical:
+  // «can't subtract times with different time sources [3 != 1]» — менеджер шлёт steady, а здесь было ROS-время).
+  // Время команды берётся из того же write(), так что типы совпадают; сменились часы менеджера — команда устарела.
+  if (!last || last->get_clock_type() != now.get_clock_type()) return false;
+  return (now - *last).seconds() < command_timeout_;
 }
 
 std::unique_ptr<CanInterface> VescSystemHardwareInterface::makeCanInterface(const std::string& name) {
@@ -312,7 +321,7 @@ return_type VescSystemHardwareInterface::write(const rclcpp::Time& time, const r
       last_nonzero_cmd_time_[i] = time;
       handlers_[i]->sendVelocity(cmd);
       all_idle = false;
-    } else if ((time - last_nonzero_cmd_time_[i]).seconds() < command_timeout_) {
+    } else if (commandedRecently(i, time)) {
       // Недавно двигались: шлём явный ноль, чтобы VESC тормозил, а не ждал своего таймаута.
       handlers_[i]->sendVelocity(0.0);
       all_idle = false;
