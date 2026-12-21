@@ -1,7 +1,7 @@
 # vesc_nexus
 
-[![ROS 2 Humble](https://img.shields.io/badge/ROS_2-Humble-blue)](https://docs.ros.org/en/humble/)
-[![ros2_control](https://img.shields.io/badge/ros2__control-SystemInterface-informational)](https://control.ros.org/humble/)
+[![ROS 2 Lyrical](https://img.shields.io/badge/ROS_2-Lyrical-blue)](https://docs.ros.org/en/lyrical/)
+[![ros2_control 6](https://img.shields.io/badge/ros2__control_6-SystemInterface-informational)](https://control.ros.org/master/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 **Hardware interface ros2_control для моторных контроллеров [VESC](https://vesc-project.com/) по CAN (SocketCAN).**
@@ -78,7 +78,8 @@ vesc_nexus/
 
 ## Требования
 
-- ROS 2 Humble, `ros2_control` (`hardware_interface`, `controller_manager`), `pluginlib`.
+- ROS 2 Lyrical, `ros2_control` 6 (`hardware_interface`, `controller_manager`), `pluginlib`.
+  Версия для ROS 2 Humble (ros2_control 2.x) — метка [`humble-last`](https://github.com/krikz/vesc_nexus/tree/humble-last).
 - Linux с SocketCAN: MCP2515 (SPI), USB-CAN, встроенный контроллер; скорость шины у всех участников одна (на Rob Box — 500 кбит/с).
 - VESC с включённой CAN-телеметрией. В VESC Tool → *App Settings → General*:
   - **CAN Status Message Mode** = `CAN_STATUS_1_2_3_4_5` — пакет STATUS_5 нужен для `battery/voltage`;
@@ -104,7 +105,7 @@ cd src/vesc_nexus && python3 -m pytest -v
 ```
 
 В Rob Box пакет собирается в образ `ros2-control` (см. `docker/main/ros2_control/Dockerfile` родительского проекта),
-где уже стоят `ros-humble-ros2-control`, `ros-humble-hardware-interface` и `can-utils`.
+где уже стоят `ros-lyrical-ros2-control`, `ros-lyrical-hardware-interface` и `can-utils`.
 
 ## Настройка
 
