@@ -16,6 +16,8 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdarg>
+#include <cstdio>
 #include <cstdint>
 #include <limits>
 #include <map>
@@ -39,6 +41,7 @@
 #include <lifecycle_msgs/msg/state.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_lifecycle/state.hpp>
+#include <rcutils/logging.h>
 
 #include "vesc_nexus/can_interface.hpp"
 #include "vesc_nexus/message_translator.hpp"
@@ -800,17 +803,87 @@ TEST(VescSystemParameters, SpeedRegulatorParametersAreChecked) {
   for (const std::string bad :
        {"<param name=\"speed_kp\">-0.1</param>", "<param name=\"speed_ki\">fast</param>",
         "<param name=\"speed_integral_limit\">1.5</param>", "<param name=\"speed_response_time\">-1</param>",
-        "<param name=\"max_rps_voltage\">0</param>"}) {
+        "<param name=\"max_rps_voltage\">0</param>", "<param name=\"telemetry_log_period\">-5</param>",
+        "<param name=\"telemetry_log_period\">often</param>"}) {
     EXPECT_EQ(initWith(bad, "speed"), hardware_interface::CallbackReturn::ERROR) << bad;
   }
   EXPECT_EQ(initWith("", "turbo"), hardware_interface::CallbackReturn::ERROR);
   for (const std::string good :
        {"", "<param name=\"speed_kp\">0.2</param><param name=\"speed_ki\">5</param>",
         "<param name=\"speed_integral_limit\">0</param><param name=\"speed_response_time\">0</param>",
-        "<param name=\"max_rps_voltage\">41.0</param>"}) {
+        "<param name=\"max_rps_voltage\">41.0</param>", "<param name=\"telemetry_log_period\">0</param>",
+        "<param name=\"telemetry_log_period\">60</param>"}) {
     EXPECT_EQ(initWith(good, "speed"), hardware_interface::CallbackReturn::SUCCESS) << good;
     EXPECT_EQ(initWith(good, "duty"), hardware_interface::CallbackReturn::SUCCESS) << good;
   }
+}
+
+// ─── Сводка колёс в журнал (krikz/rob_box_project#4283) ───────────────────────────────────────────────────────────
+
+std::mutex g_log_mutex;
+std::vector<std::string> g_log_lines;
+rcutils_logging_output_handler_t g_previous_handler = nullptr;
+
+void captureLog(const rcutils_log_location_t* location, int severity, const char* name, rcutils_time_point_value_t time,
+                const char* format, va_list* args) {
+  va_list copy;
+  va_copy(copy, *args);
+  char buffer[2048];
+  std::vsnprintf(buffer, sizeof(buffer), format, copy);
+  va_end(copy);
+  {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    g_log_lines.emplace_back(buffer);
+  }
+  if (g_previous_handler) g_previous_handler(location, severity, name, time, format, args);
+}
+
+class VescSystemCycleTelemetry : public VescSystemCycleSpeed {
+protected:
+  std::string urdf() const override {
+    return robotUrdf("<param name=\"max_rps_voltage\">41.0</param><param name=\"telemetry_log_period\">1.0</param>",
+                     "speed");
+  }
+  void SetUp() override {
+    VescSystemCycleSpeed::SetUp();
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    g_log_lines.clear();
+    g_previous_handler = rcutils_logging_get_output_handler();
+    rcutils_logging_set_output_handler(captureLog);
+  }
+  void TearDown() override {
+    rcutils_logging_set_output_handler(g_previous_handler);
+    VescSystemCycleSpeed::TearDown();
+  }
+  std::vector<std::string> telemetryLines() {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    std::vector<std::string> out;
+    for (const auto& line : g_log_lines) {
+      if (line.rfind("wheel_telemetry", 0) == 0) out.push_back(line);
+    }
+    return out;
+  }
+};
+
+TEST_F(VescSystemCycleTelemetry, MovingWheelsGiveOneLogfmtLinePerWindow) {
+  activate();
+  const double command = 0.1 / 0.1143;
+  setAll(command);
+  for (int i = 0; i < 160; ++i) cycleWithWheelsAt(command);  // 3,2 с хода при окне 1 с
+  const auto lines = telemetryLines();
+  ASSERT_EQ(lines.size(), 3u);
+  // 0,1 м/с = 0,875 рад/с колеса; eRPM в STATUS целый — 0,876.
+  for (const char* key : {" window_s=1.0", " moving_s=1.0", " left_front_w=0.87", " right_rear_w=0.87",
+                          " left_front_corr=", " left_rear_sat=0.00", " left_front_duty="}) {
+    EXPECT_NE(lines.back().find(key), std::string::npos) << key << " в «" << lines.back() << "»";
+  }
+}
+
+TEST_F(VescSystemCycleTelemetry, StandingWheelsWriteNothing) {
+  activate();
+  setAll(0.0);
+  for (int i = 0; i < 160; ++i) cycleWithWheelsAt(0.0);
+  EXPECT_TRUE(telemetryLines().empty());
 }
 
 }  // namespace

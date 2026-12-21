@@ -20,6 +20,7 @@
 #include "vesc_nexus/can_interface.hpp"
 #include "vesc_nexus/vesc_handler.hpp"
 #include "vesc_nexus/wheel_speed_regulator.hpp"
+#include "vesc_nexus/wheel_telemetry.hpp"
 
 namespace vesc_nexus {
 
@@ -98,6 +99,11 @@ private:
   std::vector<double> saturated_for_s_;    // сколько подряд регулятор колеса у потолка
   std::vector<double> since_report_s_;     // сколько прошло с прошлой строки об этом в журнале
 
+  // Сводка колёс в журнал раз в telemetry_log_period секунд хода (krikz/rob_box_project#4283): строка logfmt
+  // «wheel_telemetry …» → Loki. Стоящий робот журнал не пишет.
+  std::unique_ptr<WheelTelemetry> telemetry_;
+  void recordTelemetry(double dt);
+
   // Полные имена интерфейсов по joint ("<joint>/position" и т. д.): готовятся в on_init, в цикле строки не собираются.
   std::vector<std::string> position_interfaces_;
   std::vector<std::string> velocity_interfaces_;
@@ -109,6 +115,7 @@ private:
   std::vector<double> hw_positions_;    // рад
   std::vector<double> hw_velocities_;   // рад/с
   std::vector<double> hw_efforts_;      // ток мотора, А
+  std::vector<double> hw_duties_;       // duty из STATUS (что VESC делает сейчас), для сводки в журнал
   std::vector<double> cmd_velocities_;  // рад/с
   double hw_battery_voltage_{0.0};      // минимальное ненулевое напряжение среди VESC, В
   // Имена интерфейсов батареи — строками заранее: «battery/battery_voltage» длиннее короткой строки std::string,
