@@ -19,6 +19,7 @@
 
 #include "vesc_nexus/can_interface.hpp"
 #include "vesc_nexus/vesc_handler.hpp"
+#include "vesc_nexus/wheel_speed_regulator.hpp"
 
 namespace vesc_nexus {
 
@@ -54,6 +55,9 @@ public:
   /// Статусы какого-то VESC молчат дольше status_timeout: write() шлёт ноль всем колёсам (#6619).
   bool statusFailStop() const { return fail_stop_; }
 
+  /// Режим speed: регулятор колеса i упёрся в потолок поправки (колесо не выходит на команду).
+  bool speedRegulatorSaturated(std::size_t i) const { return i < regulators_.size() && regulators_[i].saturated(); }
+
   /// Приоритет SCHED_FIFO потока приёма CAN по умолчанию: ниже цикла controller_manager (50).
   static constexpr int kDefaultCanRxPriority = 49;
 
@@ -77,9 +81,22 @@ private:
   /// Сторож статусов (#6619): возраст STATUS каждого VESC на now (от активации, если статуса после неё не было),
   /// вход в «стоп» и выход из него. true — сейчас стоп: все колёса получают ноль.
   bool watchStatuses(SteadyTime now);
+  /// Режим speed: скорость колеса i при duty 1 на нынешнем напряжении батареи, рад/с. Калибровка max_rps снята при
+  /// max_rps_voltage; без этого параметра или пока напряжение неизвестно — как при калибровке.
+  double speedAtFullDuty(std::size_t i) const;
+  /// Режим speed: duty колеса i от регулятора; заодно строка в журнал, если колесо долго не выходит на команду.
+  double regulatedDuty(std::size_t i, double cmd, double dt);
 
   std::unique_ptr<CanInterface> can_;
   std::vector<std::unique_ptr<VescHandler>> handlers_;
+
+  // Режим speed (krikz/rob_box_project#6733): по регулятору на колесо. Скорость меряет eRPM из STATUS, duty —
+  // прямая связь по max_rps (с поправкой на напряжение батареи) плюс ограниченная поправка ПИ.
+  ControlMode control_mode_{ControlMode::DUTY};
+  std::vector<WheelSpeedRegulator> regulators_;
+  double max_rps_voltage_{0.0};            // В, при котором снят max_rps; 0 — без поправки на напряжение
+  std::vector<double> saturated_for_s_;    // сколько подряд регулятор колеса у потолка
+  std::vector<double> since_report_s_;     // сколько прошло с прошлой строки об этом в журнале
 
   // Полные имена интерфейсов по joint ("<joint>/position" и т. д.): готовятся в on_init, в цикле строки не собираются.
   std::vector<std::string> position_interfaces_;

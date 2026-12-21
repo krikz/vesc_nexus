@@ -254,6 +254,34 @@ TEST_F(VescHandlerTest, ExtremeErpmStaysFinite) {
   EXPECT_TRUE(std::isfinite(handler_->getAccumulatedPosition()));
 }
 
+// ─── Режим SPEED: duty считает регулятор в интерфейсе, обработчик отдаёт калибровку и шлёт готовый duty ─────────
+
+TEST_F(VescHandlerTest, SpeedModeSendsTheGivenDutyAsIs) {
+  handler_->setControlMode(ControlMode::SPEED);
+  ASSERT_TRUE(handler_->sendDuty(0.0123));
+  ASSERT_TRUE(handler_->sendDuty(-0.5));
+  EXPECT_FALSE(handler_->sendDuty(kNaN));
+  ASSERT_EQ(sent_.size(), 2u);
+  EXPECT_EQ(vesc_nexus::packetIdFromCanId(sent_[0].can_id), vesc_nexus::CAN_PACKET_SET_DUTY);
+  EXPECT_EQ(decodeInt32BE(sent_[0]), 1230);
+  EXPECT_EQ(decodeInt32BE(sent_[1]), -50000);
+}
+
+TEST_F(VescHandlerTest, SpeedModeDoesNotAddMinDuty) {
+  handler_->setControlMode(ControlMode::SPEED);
+  handler_->setMaxRps(10.0);
+  handler_->setMinDuty(0.05);
+  ASSERT_TRUE(handler_->sendVelocity(kTwoPi * 0.1));  // 0,1 об/с колеса → duty 0,01, без добавки
+  ASSERT_EQ(sent_.size(), 1u);
+  EXPECT_EQ(decodeInt32BE(sent_[0]), 1000);
+}
+
+TEST_F(VescHandlerTest, WheelSpeedAtFullDutyFollowsTheCalibration) {
+  handler_->setMaxRps(16.1772);
+  handler_->setGearRatio(2.87742);
+  EXPECT_NEAR(handler_->wheelSpeedAtFullDuty(), 16.1772 * kTwoPi / 2.87742, 1e-12);
+}
+
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

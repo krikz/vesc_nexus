@@ -44,6 +44,7 @@
 #include "vesc_nexus/message_translator.hpp"
 #include "vesc_nexus/vesc_handler.hpp"
 #include "vesc_nexus/vesc_system_hardware_interface.hpp"
+#include "vesc_nexus/wheel_speed_regulator.hpp"
 
 namespace {
 
@@ -78,7 +79,7 @@ std::string jointXml(const std::string& name, uint8_t can_id) {
          "</joint>";
 }
 
-std::string robotUrdf(const std::string& extra_hardware_params = "") {
+std::string robotUrdf(const std::string& extra_hardware_params = "", const std::string& control_mode = "duty") {
   std::string urdf =
     "<?xml version=\"1.0\"?><robot name=\"vesc_cycle_test\"><link name=\"base_link\"/>";
   for (const auto& [joint, can_id] : kJoints) {
@@ -92,7 +93,7 @@ std::string robotUrdf(const std::string& extra_hardware_params = "") {
           "<param name=\"can_interface\">can0</param>"
           "<param name=\"gear_ratio\">2.87742</param>"
           "<param name=\"min_duty\">0.05</param>"
-          "<param name=\"control_mode\">duty</param>"
+          "<param name=\"control_mode\">" + control_mode + "</param>"
           "<param name=\"command_timeout\">" + std::to_string(kCommandTimeout) + "</param>" +
           extra_hardware_params + "</hardware>";
   for (const auto& [joint, can_id] : kJoints) urdf += jointXml(joint, can_id);
@@ -237,13 +238,15 @@ protected:
 
   /// Часы менеджера: ROS-время, как в Humble; наследник ниже — steady, как controller_manager ros2_control 6.
   virtual rcl_clock_type_t clockType() const { return RCL_ROS_TIME; }
+  /// URDF стенда: по умолчанию режим duty, как у робота; наследники меняют режим и параметры.
+  virtual std::string urdf() const { return robotUrdf(); }
 
   void SetUp() override {
     bus_ = std::make_shared<FakeBus>();
     clock_ = std::make_shared<rclcpp::Clock>(clockType());
     rm_ = std::make_unique<hardware_interface::ResourceManager>(clock_, rclcpp::get_logger("vesc_cycle_test"));
 
-    const auto infos = hardware_interface::parse_control_resources_from_urdf(robotUrdf());
+    const auto infos = hardware_interface::parse_control_resources_from_urdf(urdf());
     ASSERT_EQ(infos.size(), 1u);
     hardware_interface::HardwareComponentParams params;
     params.hardware_info = infos[0];
@@ -671,6 +674,143 @@ TEST_F(VescSystemCycleSteady, SteadyClockOfTheLyricalControllerManagerKeepsTheCy
   for (int i = 0; i < 5; ++i) cycle();
   EXPECT_TRUE(bus_->take().empty());
   EXPECT_TRUE(bus_->open) << "write() не должен уводить железо в ошибку и закрывать CAN";
+}
+
+// ─── Режим speed: регулятор скорости колеса в драйвере (krikz/rob_box_project#6733) ──────────────────────────────
+
+constexpr double kMaxRpsVoltage = 41.0;  // В: при этом напряжении снят max_rps (стенд)
+
+/// Скорость колеса при duty 1 по калибровке стенда, рад/с.
+double speedAtFullDuty() { return kMaxRps * 2.0 * M_PI / kGearRatio; }
+
+/// duty из кадра SET_DUTY.
+double dutyOf(const can_frame& frame) { return int32Of(frame) / 100000.0; }
+
+class VescSystemCycleSpeed : public VescSystemCycle {
+protected:
+  rcl_clock_type_t clockType() const override { return RCL_STEADY_TIME; }
+  std::string urdf() const override {
+    return robotUrdf("<param name=\"max_rps_voltage\">" + std::to_string(kMaxRpsVoltage) + "</param>", "speed");
+  }
+
+  /// Цикл, в котором каждое колесо «крутится» с заданной скоростью (рад/с): STATUS с соответствующим eRPM.
+  void cycleWithWheelsAt(double wheel_rad_s) {
+    const auto erpm = static_cast<int32_t>(std::lround(wheel_rad_s / (2.0 * M_PI) * kGearRatio * (kPoles / 2) * 60.0));
+    for (const auto& [joint, can_id] : kJoints) {
+      (void)joint;
+      last_status_[can_id] = statusFrame(can_id, erpm, 0);
+    }
+    cycle();
+  }
+};
+
+// Первый шаг с места — одна калибровка: duty = ω·gear_ratio / (2π·max_rps), без прежней добавки min_duty 0,05.
+TEST_F(VescSystemCycleSpeed, StartIsTheCalibrationWithoutMinDuty) {
+  activate();
+  bus_->take();
+  const double command = 0.025 / 0.1143;  // 0,025 м/с: у duty с min_duty робот ехал 0,11 м/с
+  setAll(command);
+  cycle();
+  const auto sent = byVesc(bus_->take());
+  ASSERT_EQ(sent.size(), kJoints.size());
+  for (const auto& [id, frame] : sent) {
+    EXPECT_EQ(vesc_nexus::packetIdFromCanId(frame.can_id), vesc_nexus::CAN_PACKET_SET_DUTY) << "VESC " << int(id);
+    EXPECT_NEAR(dutyOf(frame), command / speedAtFullDuty(), 2e-5) << "VESC " << int(id);
+    EXPECT_LT(dutyOf(frame), 0.01) << "VESC " << int(id) << ": min_duty в режиме speed не прибавляется";
+  }
+}
+
+// Колесо не идёт (стоит на месте): регулятор добавляет duty, но не больше своего потолка.
+TEST_F(VescSystemCycleSpeed, StalledWheelGetsMoreDutyUpToTheLimitAndIsReported) {
+  activate();
+  const double command = 0.1 / 0.1143;
+  setAll(command);
+  for (int i = 0; i < 150; ++i) cycleWithWheelsAt(0.0);  // 3 с на 50 Гц
+  const auto sent = byVesc(bus_->take());
+  ASSERT_EQ(sent.size(), kJoints.size());
+  const double feedforward = command / speedAtFullDuty();
+  const vesc_nexus::WheelSpeedRegulatorConfig defaults;
+  for (const auto& [id, frame] : sent) {
+    EXPECT_NEAR(dutyOf(frame), feedforward * (1.0 + defaults.kp) + defaults.integral_limit, 2e-5) << "VESC " << int(id);
+  }
+  for (std::size_t i = 0; i < kJoints.size(); ++i) EXPECT_TRUE(vesc_->speedRegulatorSaturated(i)) << i;
+
+  // Нулевая команда: явный ноль и сброс поправки; следующий старт — снова от одной калибровки.
+  setAll(0.0);
+  cycleWithWheelsAt(0.0);
+  for (const auto& frame : bus_->take()) EXPECT_EQ(int32Of(frame), 0);
+  for (std::size_t i = 0; i < kJoints.size(); ++i) EXPECT_FALSE(vesc_->speedRegulatorSaturated(i)) << i;
+  setAll(command);
+  cycleWithWheelsAt(0.0);
+  for (const auto& frame : bus_->take()) EXPECT_NEAR(dutyOf(frame), feedforward, 2e-5);
+}
+
+// Колесо идёт ровно с командой: поправка не копится, duty остаётся калибровочным.
+TEST_F(VescSystemCycleSpeed, WheelAtTheCommandKeepsTheCalibrationDuty) {
+  activate();
+  const double command = 0.2 / 0.1143;
+  setAll(command);
+  for (int i = 0; i < 100; ++i) cycleWithWheelsAt(command);
+  for (const auto& frame : byVesc(bus_->take())) {
+    EXPECT_NEAR(dutyOf(frame.second), command / speedAtFullDuty(), 0.002) << "VESC " << int(frame.first);
+  }
+}
+
+// Батарея села: на 33 В при калибровке на 41 В тот же заказ требует в 41/33 раза больше duty.
+TEST_F(VescSystemCycleSpeed, LowBatteryRaisesTheFeedforward) {
+  activate();
+  for (const auto& [joint, can_id] : kJoints) {
+    (void)joint;
+    bus_->receive(status5Frame(can_id, 330));
+  }
+  const double command = 0.1 / 0.1143;
+  setAll(command);
+  cycle();
+  for (const auto& frame : byVesc(bus_->take())) {
+    EXPECT_NEAR(dutyOf(frame.second), command / speedAtFullDuty() * kMaxRpsVoltage / 33.0, 2e-5)
+      << "VESC " << int(frame.first);
+  }
+}
+
+// Сторож статусов (#6619) в режиме speed тот же: молчит VESC — ноль всем.
+TEST_F(VescSystemCycleSpeed, SilentVescStillStopsEveryWheel) {
+  activate();
+  setAll(1.0);
+  runFor(0.2);
+  bus_->take();
+  alive_.erase(124);
+  std::this_thread::sleep_for(std::chrono::duration<double>(kStatusTimeout + 0.05));
+  cycle();
+  EXPECT_TRUE(vesc_->statusFailStop());
+  const auto sent = byVesc(bus_->take());
+  ASSERT_EQ(sent.size(), kJoints.size());
+  for (const auto& [id, frame] : sent) EXPECT_EQ(int32Of(frame), 0) << "VESC " << int(id);
+}
+
+TEST(VescSystemParameters, SpeedRegulatorParametersAreChecked) {
+  auto initWith = [](const std::string& extra, const std::string& mode) {
+    const auto infos = hardware_interface::parse_control_resources_from_urdf(robotUrdf(extra, mode));
+    hardware_interface::HardwareComponentParams params;
+    params.hardware_info = infos.at(0);
+    params.clock = std::make_shared<rclcpp::Clock>(RCL_STEADY_TIME);
+    params.logger = rclcpp::get_logger(kComponent);
+    TestableVesc vesc(std::make_shared<FakeBus>());
+    return vesc.init(params);
+  };
+  for (const std::string bad :
+       {"<param name=\"speed_kp\">-0.1</param>", "<param name=\"speed_ki\">fast</param>",
+        "<param name=\"speed_integral_limit\">1.5</param>", "<param name=\"speed_response_time\">-1</param>",
+        "<param name=\"max_rps_voltage\">0</param>"}) {
+    EXPECT_EQ(initWith(bad, "speed"), hardware_interface::CallbackReturn::ERROR) << bad;
+  }
+  EXPECT_EQ(initWith("", "turbo"), hardware_interface::CallbackReturn::ERROR);
+  for (const std::string good :
+       {"", "<param name=\"speed_kp\">0.2</param><param name=\"speed_ki\">5</param>",
+        "<param name=\"speed_integral_limit\">0</param><param name=\"speed_response_time\">0</param>",
+        "<param name=\"max_rps_voltage\">41.0</param>"}) {
+    EXPECT_EQ(initWith(good, "speed"), hardware_interface::CallbackReturn::SUCCESS) << good;
+    EXPECT_EQ(initWith(good, "duty"), hardware_interface::CallbackReturn::SUCCESS) << good;
+  }
 }
 
 }  // namespace

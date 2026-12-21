@@ -15,8 +15,10 @@
 namespace vesc_nexus {
 
 enum class ControlMode {
-  DUTY,  ///< Открытый контур: duty cycle. Скорость задаётся через калибровку max_rps.
-  RPM    ///< Замкнутый контур: целевой ERPM, скорость держит PID внутри VESC.
+  DUTY,   ///< Открытый контур: duty cycle. Скорость задаётся через калибровку max_rps.
+  RPM,    ///< Замкнутый контур: целевой ERPM, скорость держит PID внутри VESC.
+  SPEED   ///< Замкнутый контур в драйвере: duty по калибровке max_rps плюс поправка регулятора по eRPM
+          ///< (WheelSpeedRegulator в VescSystemHardwareInterface); min_duty не применяется.
 };
 
 /// processCanFrame() вызывается из потока приёма CAN, остальные методы — из потока controller_manager.
@@ -34,7 +36,7 @@ public:
 
   /// Передаточное число редуктора: wheel_rps = motor_rps / gear_ratio. Невалидное значение игнорируется.
   void setGearRatio(double gear_ratio);
-  /// Обороты мотора в секунду при duty = 100 % (только режим DUTY). Невалидное значение игнорируется.
+  /// Обороты мотора в секунду при duty = 100 % (режимы DUTY и SPEED). Невалидное значение игнорируется.
   void setMaxRps(double max_rps);
   /// Минимальный duty для преодоления мёртвой зоны, 0..1 (только режим DUTY). Невалидное значение игнорируется.
   void setMinDuty(double min_duty);
@@ -43,7 +45,13 @@ public:
   void processCanFrame(const can_frame& frame);
 
   /// Отправить скорость колеса (рад/с) в текущем режиме. NaN/Inf не отправляется, возвращает false.
+  /// В режиме SPEED это duty по одной калибровке, без min_duty и без поправки: регулятор живёт в интерфейсе
+  /// и шлёт свой duty через sendDuty(); отсюда в этом режиме уходит только ноль (стоп).
   bool sendVelocity(double wheel_rad_s);
+  /// Отправить duty как есть, [-1, 1] (режим SPEED: duty посчитал регулятор). NaN/Inf не отправляется.
+  bool sendDuty(double duty);
+  /// Скорость колеса при duty = 100 % по калибровке max_rps, рад/с (с учётом gear_ratio).
+  double wheelSpeedAtFullDuty() const;
 
   uint8_t getCanId() const { return can_id_; }
   const std::string& getLabel() const { return label_; }

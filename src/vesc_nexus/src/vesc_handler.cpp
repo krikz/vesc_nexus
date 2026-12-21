@@ -62,7 +62,8 @@ double VescHandler::motorRpsFor(double wheel_rad_s) const { return wheel_rad_s /
 double VescHandler::dutyFor(double wheel_rad_s) const {
   double duty = std::clamp(motorRpsFor(wheel_rad_s) / max_rps_, -kDutyLimit, kDutyLimit);
   // Компенсация мёртвой зоны: |duty| из (0, 1] отображается в [min_duty, 1], ноль остаётся нулём.
-  if (min_duty_ > 0.0 && duty != 0.0) {
+  // Только открытый контур: в режиме SPEED трение добирает регулятор, постоянная добавка ему мешала бы.
+  if (control_mode_ == ControlMode::DUTY && min_duty_ > 0.0 && duty != 0.0) {
     duty = std::copysign(min_duty_ + std::abs(duty) * (1.0 - min_duty_), duty);
   }
   return duty;
@@ -82,6 +83,17 @@ bool VescHandler::sendVelocity(double wheel_rad_s) {
                               : createSetDutyCycleFrame(can_id_, dutyFor(wheel_rad_s));
   return send_frame_(frame);
 }
+
+bool VescHandler::sendDuty(double duty) {
+  if (!send_frame_) return false;
+  if (!std::isfinite(duty)) {
+    RCLCPP_ERROR_ONCE(logger(), "[%s] non-finite duty (%g), not sending", label_.c_str(), duty);
+    return false;
+  }
+  return send_frame_(createSetDutyCycleFrame(can_id_, duty));
+}
+
+double VescHandler::wheelSpeedAtFullDuty() const { return max_rps_ * kTwoPi / gear_ratio_; }
 
 // ─── Телеметрия ─────────────────────────────────────────────────────────────
 

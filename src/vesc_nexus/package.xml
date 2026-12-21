@@ -2,10 +2,11 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>vesc_nexus</name>
-  <version>2.2.0</version>
+  <version>2.3.0</version>
   <description>
     ros2_control hardware interface for VESC motor controllers over SocketCAN.
-    Drives several VESC on one CAN bus in duty-cycle or closed-loop RPM mode and
+    Drives several VESC on one CAN bus in duty-cycle, closed-loop wheel speed (duty with
+    a regulator on eRPM feedback) or VESC RPM mode and
     reports wheel velocity, position, motor current and battery voltage.
   </description>
 
