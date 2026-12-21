@@ -343,6 +343,8 @@ TEST_F(VescSystemCycle, InterfacesAreTheSameAsBeforeTheLyricalPort) {
     }
   }
   EXPECT_TRUE(rm_->state_interface_exists(vesc_nexus::VescSystemHardwareInterface::kBatteryVoltageInterface));
+  // Режим batteries у battery_state_broadcaster 6.x читает <батарея>/battery_voltage.
+  EXPECT_TRUE(rm_->state_interface_exists("battery/battery_voltage"));
 }
 
 TEST_F(VescSystemCycle, VelocityCommandReachesTheBusAsTheSameDutyFrameEveryCycle) {
@@ -383,8 +385,9 @@ TEST_F(VescSystemCycle, TelemetryBecomesJointStatesAndBatteryVoltage) {
     EXPECT_DOUBLE_EQ(state(joint + "/effort"), 2.5) << joint;
     EXPECT_TRUE(std::isfinite(state(joint + "/position"))) << joint;
   }
-  // battery/voltage — минимум по VESC, приславшим STATUS_5.
+  // battery/voltage и battery/battery_voltage — минимум по VESC, приславшим STATUS_5.
   EXPECT_NEAR(state(vesc_nexus::VescSystemHardwareInterface::kBatteryVoltageInterface), 24.9, 1e-9);
+  EXPECT_NEAR(state(vesc_nexus::VescSystemHardwareInterface::kBatteryStateVoltageInterface), 24.9, 1e-9);
 }
 
 TEST_F(VescSystemCycle, NonFiniteCommandIsSentAsZeroAndResetInTheInterface) {
