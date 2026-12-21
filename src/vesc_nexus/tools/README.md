@@ -18,6 +18,7 @@ sudo ip link set can0 up type can bitrate 500000
 | `vesc_can.py` | Общий модуль протокола и шины | Используется всеми скриптами, покрыт тестами |
 | `read_app_timeout.py` | Таймаут команд в прошивке (`timeout_msec`, `timeout_brake_current`) — **только запрос настроек, без команд мотору** | JSON на VESC; `ros2-control` останавливать не нужно |
 | `read_mcconf.py` | Настройки мотора (`mc_configuration`): режим датчика FOC, таблица холлов, порог интерполяции, R/L/поток — **только запрос**, разбор по `confgenerator.c` прошивки | JSON на VESC; `ros2-control` останавливать не нужно |
+| `set_mcconf.py` | **Запись** полей `mc_configuration` во флеш VESC (`COMM_SET_MCCONF`): копия, сверка до и после, откат из копии; без `--confirm` — сухой прогон | JSON на VESC; колёса должны стоять |
 
 Во всех скриптах обороты **механические** (вал мотора): `rpm = ERPM / pole_pairs`,
 где `pole_pairs = число полюсов / 2`. Для моторов Rob Box (30 полюсов) `--pole-pairs 15`.
@@ -123,3 +124,20 @@ python3 read_mcconf.py decode mcconf.jsonl --confgenerator confgenerator.c --hea
 Rob Box, 21.12.2026: прошивка 6.05, плата `60`; все четыре — FOC по датчикам Холла (`foc_sensor_mode` 2) с
 `foc_hall_interp_erpm` 150. Ниже 150 eRPM (≈ 0,04 м/с колеса) угол ротора — ступенями по 60°: колесо идёт рывками
 (krikz/rob_box_project#6733).
+
+## set_mcconf.py
+
+**Меняет настройку мотора во флеше VESC — только по слову владельца робота, колёса стоят.**
+
+```bash
+python3 set_mcconf.py --ids 49 94 81 124 --set foc_hall_interp_erpm=50 --expect foc_hall_interp_erpm=150 \
+    --confgenerator confgenerator.c --header confgenerator.h --backup mcconf_backup.jsonl          # сухой прогон
+python3 set_mcconf.py ... --confirm                                                                # запись
+python3 set_mcconf.py --ids 49 --restore mcconf_backup.jsonl --backup mcconf_backup2.jsonl ... --confirm   # откат
+```
+
+Перед записью конфиг читается и дописывается в `--backup`; нынешние значения сверяются с `--expect`; меняются
+только байты названных полей. Буфер уходит кадрами `FILL_RX_BUFFER(_LONG)` + `PROCESS_RX_BUFFER` с CRC16, как
+`comm_can_send_buffer` прошивки, — недошедший кадр VESC отбросит. После подтверждения конфиг читается снова и
+сверяется с записанным. Пока VESC применяет настройку, его статусы молчат ~0,1 с: сторож статусов vesc_nexus даст
+стоп всем колёсам на 0,5 с.
