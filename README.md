@@ -19,7 +19,8 @@
   - **`duty`** — открытый контур: duty cycle по калибровке `max_rps`, компенсация мёртвой зоны `min_duty`;
   - **`rpm`** — замкнутый контур: целевой ERPM, скорость держит PID внутри VESC.
 - Учёт редуктора (`gear_ratio`) и в командах, и в обратной связи.
-- Состояние по каждому колесу: `position` (рад), `velocity` (рад/с), `effort` (А); общее `battery/voltage` (В).
+- Состояние по каждому колесу: `position` (рад), `velocity` (рад/с), `effort` (А); общее напряжение батареи (В) —
+  `battery/voltage` и `battery/battery_voltage` (для `battery_state_broadcaster`, см. «Батарея»).
 - Таймаут команд: после `command_timeout` секунд нулевой скорости фреймы не отправляются и VESC отпускает мотор.
 - Сторож статусов: любой VESC молчит дольше `status_timeout` — ноль всем колёсам, назад после `status_recovery`
   ровных статусов у всех; состояние каждого VESC — в `control_msgs/HardwareStatus` (`~/hardware_status`).
@@ -169,6 +170,21 @@ cd src/vesc_nexus && python3 -m pytest -v
 | `<joint>/velocity` (state) | рад/с колеса | CAN STATUS, ERPM |
 | `<joint>/effort` (state) | А, ток мотора | CAN STATUS |
 | `battery/voltage` (state) | В | минимум ненулевых `voltage_input` по всем VESC (CAN STATUS_5) |
+| `battery/battery_voltage` (state) | В | то же значение под именем режима `batteries` у `battery_state_broadcaster` |
+
+### Батарея
+
+`battery_state_broadcaster` из ros2_controllers 6.x (Lyrical) читает `<батарея>/battery_voltage` в режиме
+`batteries`. Устаревший режим `sensor_name` (интерфейс `<датчик>/voltage`) в 6.11 из YAML не настроить: параметр
+`batteries` обязателен, а пустой список `[]` парсер параметров ROS 2 не принимает. Конфигурация:
+
+```yaml
+battery_state_broadcaster:
+  ros__parameters:
+    batteries: [battery]
+    battery:
+      power_supply_technology: 2  # Li-ion
+```
 
 ### Контроллер
 
@@ -246,7 +262,7 @@ ros2 topic echo /vescsystem/hardware_status   # при status_publish_rate > 0: 
 | `write('can0') failed: No buffer space available` | Нет терминаторов 120 Ом, VESC обесточены или не отвечают (ACK). |
 | `velocity` в `/joint_states` всегда 0 | VESC не шлют STATUS: включите CAN Status Message Mode и проверьте VESC ID в `candump`. |
 | `No status from VESC … zero to every wheel` | Нет STATUS от этого VESC дольше `status_timeout`: питание VESC, разъём CAN, VESC ID; колёса стоят, пока статусы не вернутся на `status_recovery`. |
-| `battery/voltage` всегда 0 | Не включён STATUS_5 (режим `CAN_STATUS_1_2_3_4_5`). |
+| `battery/voltage` (и `battery/battery_voltage`) всегда 0 | Не включён STATUS_5 (режим `CAN_STATUS_1_2_3_4_5`). |
 | Робот едет быстрее/медленнее команды | Неверный `gear_ratio` или `max_rps`; см. «Калибровка». |
 | Дрожание на малых оборотах в режиме `rpm` | Настройте PID скорости в VESC Tool или вернитесь к `duty` с `min_duty`. |
 

@@ -36,7 +36,8 @@ public:
   hardware_interface::CallbackReturn on_error(const rclcpp_lifecycle::State& previous_state) override;
 
   // ros2_control 6 (Lyrical): интерфейсы из URDF ros2_control создаёт и хранит сам; то, чего в URDF нет
-  // (effort, battery/voltage и, на всякий случай, position/velocity), драйвер добавляет как «unlisted».
+  // (effort, battery/voltage, battery/battery_voltage и, на всякий случай, position/velocity), драйвер добавляет
+  // как «unlisted».
   std::vector<hardware_interface::InterfaceDescription> export_unlisted_state_interface_descriptions() override;
   std::vector<hardware_interface::InterfaceDescription> export_unlisted_command_interface_descriptions() override;
 
@@ -53,8 +54,11 @@ public:
   /// Статусы какого-то VESC молчат дольше status_timeout: write() шлёт ноль всем колёсам (#6619).
   bool statusFailStop() const { return fail_stop_; }
 
-  /// Имя интерфейса напряжения батареи (минимум по VESC, В).
+  /// Имя интерфейса напряжения батареи (минимум по VESC, В): режим sensor_name у battery_state_broadcaster.
   static constexpr const char* kBatteryVoltageInterface = "battery/voltage";
+  /// То же напряжение под именем режима batteries у battery_state_broadcaster 6.x (Lyrical): он читает
+  /// <батарея>/battery_voltage. Режим sensor_name в 6.11 из YAML не настроить (krikz/rob_box_project#6302).
+  static constexpr const char* kBatteryStateVoltageInterface = "battery/battery_voltage";
 
 protected:
   /// Создать интерфейс шины по имени из URDF (параметр can_interface). Тест цикла подменяет шину,
@@ -87,6 +91,10 @@ private:
   std::vector<double> hw_efforts_;      // ток мотора, А
   std::vector<double> cmd_velocities_;  // рад/с
   double hw_battery_voltage_{0.0};      // минимальное ненулевое напряжение среди VESC, В
+  // Имена интерфейсов батареи — строками заранее: «battery/battery_voltage» длиннее короткой строки std::string,
+  // сборка в read() выделяла бы память в цикле управления.
+  const std::string battery_voltage_interface_{kBatteryVoltageInterface};
+  const std::string battery_state_voltage_interface_{kBatteryStateVoltageInterface};
 
   // Таймаут команд: после command_timeout_ секунд нулевых команд фреймы не отправляются, мотор расслабляется.
   // Время берётся только из аргумента write(): тип часов задаёт controller_manager (Humble — ROS-время, ros2_control 6

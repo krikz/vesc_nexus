@@ -277,6 +277,7 @@ std::unique_ptr<CanInterface> VescSystemHardwareInterface::makeCanInterface(cons
 
 // Набор интерфейсов тот же, что у прежней версии: на каждый joint position, velocity, effort (состояние)
 // и velocity (команда), плюс battery/voltage. Объявленные в URDF создаёт ros2_control, остальные — здесь.
+// battery/battery_voltage — то же напряжение для режима batteries у battery_state_broadcaster 6.x.
 std::vector<hardware_interface::InterfaceDescription>
 VescSystemHardwareInterface::export_unlisted_state_interface_descriptions() {
   std::vector<hardware_interface::InterfaceDescription> unlisted;
@@ -287,6 +288,7 @@ VescSystemHardwareInterface::export_unlisted_state_interface_descriptions() {
     }
   }
   unlisted.emplace_back("battery", doubleInterface("voltage"));
+  unlisted.emplace_back("battery", doubleInterface("battery_voltage"));
   return unlisted;
 }
 
@@ -326,7 +328,8 @@ return_type VescSystemHardwareInterface::read(const rclcpp::Time&, const rclcpp:
     set_state(velocity_interfaces_[i], hw_velocities_[i]);
     set_state(effort_interfaces_[i], hw_efforts_[i]);
   }
-  set_state(std::string(kBatteryVoltageInterface), hw_battery_voltage_);
+  set_state(battery_voltage_interface_, hw_battery_voltage_);
+  set_state(battery_state_voltage_interface_, hw_battery_voltage_);
   return return_type::OK;
 }
 
