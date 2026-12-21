@@ -28,7 +28,24 @@ rclcpp::Logger logger() { return rclcpp::get_logger("VescSystemHardwareInterface
 /// Команды по модулю меньше этого считаются нулём (шум контроллера).
 constexpr double kZeroVelocityThreshold = 1e-3;  // рад/с
 
-const char* modeName(ControlMode mode) { return mode == ControlMode::RPM ? "rpm" : "duty"; }
+/// Режим speed: поправка на напряжение батареи не уходит дальше этих долей от калибровочного (10S: 30–42 В при
+/// калибровке на 41 В — 0,73–1,02); за пределами — показание напряжения, которому верить нельзя.
+constexpr double kMinVoltageScale = 0.5;
+constexpr double kMaxVoltageScale = 1.5;
+/// Режим speed: регулятор у потолка дольше этого — строка в журнал, не чаще раза в kSaturationReportEvery.
+constexpr double kSaturationReportAfter = 1.0;   // с
+constexpr double kSaturationReportEvery = 30.0;  // с
+
+const char* modeName(ControlMode mode) {
+  switch (mode) {
+    case ControlMode::RPM:
+      return "rpm";
+    case ControlMode::SPEED:
+      return "speed";
+    default:
+      return "duty";
+  }
+}
 
 [[noreturn]] void fail(const std::string& scope, const std::string& key, const std::string& why) {
   throw std::invalid_argument(scope + ": parameter " + key + " " + why);
@@ -62,6 +79,18 @@ double positiveDouble(const Params& params, const std::string& key, const std::s
   if (it == params.end() && std::isnan(fallback)) fail(scope, key, "is required");
   const double value = (it == params.end()) ? fallback : toDouble(it->second, key, scope);
   if (!std::isfinite(value) || value <= 0.0) fail(scope, key, "must be a positive finite number");
+  return value;
+}
+
+/// Неотрицательное конечное число не больше upper; при отсутствии параметра — fallback.
+double boundedDouble(const Params& params, const std::string& key, const std::string& scope, double fallback,
+                     double upper) {
+  const auto it = params.find(key);
+  if (it == params.end()) return fallback;
+  const double value = toDouble(it->second, key, scope);
+  if (!std::isfinite(value) || value < 0.0 || value > upper) {
+    fail(scope, key, "must be in [0, " + std::to_string(upper) + "]");
+  }
   return value;
 }
 
@@ -110,10 +139,13 @@ CallbackReturn VescSystemHardwareInterface::on_init(
     if (const auto it = hw.find("control_mode"); it != hw.end()) {
       if (it->second == "rpm" || it->second == "RPM") {
         mode = ControlMode::RPM;
+      } else if (it->second == "speed" || it->second == "SPEED") {
+        mode = ControlMode::SPEED;
       } else if (it->second != "duty" && it->second != "DUTY") {
-        fail(scope, "control_mode", "must be duty or rpm, got " + it->second);
+        fail(scope, "control_mode", "must be duty, speed or rpm, got " + it->second);
       }
     }
+    control_mode_ = mode;
 
     const double gear_ratio = positiveDouble(hw, "gear_ratio", scope, 1.0);
     command_timeout_ = positiveDouble(hw, "command_timeout", scope, 0.5);
@@ -136,8 +168,24 @@ CallbackReturn VescSystemHardwareInterface::on_init(
       if (!std::isfinite(min_duty) || min_duty < 0.0 || min_duty >= 1.0) fail(scope, "min_duty", "must be in [0, 1)");
     }
 
+    // Режим speed (krikz/rob_box_project#6733): регулятор скорости колеса в драйвере. Значения проверяются в любом
+    // режиме, работают только в speed.
+    WheelSpeedRegulatorConfig regulator;
+    regulator.kp = boundedDouble(hw, "speed_kp", scope, regulator.kp, 10.0);
+    regulator.ki = boundedDouble(hw, "speed_ki", scope, regulator.ki, 100.0);
+    regulator.integral_limit = boundedDouble(hw, "speed_integral_limit", scope, regulator.integral_limit, 1.0);
+    regulator.response_time = boundedDouble(hw, "speed_response_time", scope, regulator.response_time, 5.0);
+    max_rps_voltage_ = hw.count("max_rps_voltage") != 0 ? positiveDouble(hw, "max_rps_voltage", scope, 1.0) : 0.0;
+
     RCLCPP_INFO(logger(), "can_interface=%s control_mode=%s gear_ratio=%.3f min_duty=%.3f command_timeout=%.2fs",
                 can_name.c_str(), modeName(mode), gear_ratio, min_duty, command_timeout_);
+    if (mode == ControlMode::SPEED) {
+      RCLCPP_INFO(logger(),
+                  "speed regulator: kp=%.3f ki=%.2f/s integral_limit=%.3f response_time=%.3fs, max_rps measured at "
+                  "%.1f V (0 = no battery voltage correction)",
+                  regulator.kp, regulator.ki, regulator.integral_limit, regulator.response_time, max_rps_voltage_);
+      if (min_duty > 0.0) RCLCPP_INFO(logger(), "min_duty=%.3f is not used in speed mode", min_duty);
+    }
     RCLCPP_INFO(logger(), "status_timeout=%.3fs status_recovery=%.2fs: no VESC status for longer stops every wheel",
                 status_timeout_, status_recovery_);
 
@@ -161,6 +209,9 @@ CallbackReturn VescSystemHardwareInterface::on_init(
     hw_efforts_.assign(n, 0.0);
     cmd_velocities_.assign(n, 0.0);
     last_nonzero_cmd_time_.assign(n, std::nullopt);
+    regulators_.assign(mode == ControlMode::SPEED ? n : 0, WheelSpeedRegulator(regulator));
+    saturated_for_s_.assign(regulators_.size(), 0.0);
+    since_report_s_.assign(regulators_.size(), kSaturationReportEvery);
     {
       std::lock_guard<std::mutex> lock(status_mutex_);
       status_age_s_.assign(n, std::numeric_limits<double>::quiet_NaN());
@@ -193,8 +244,9 @@ CallbackReturn VescSystemHardwareInterface::on_init(
       handler->setGearRatio(gear_ratio);
       handler->setMinDuty(min_duty);
 
-      if (mode == ControlMode::DUTY) {
-        // В режиме duty скорость задаётся через калибровку: duty = motor_rps / max_rps.
+      if (mode != ControlMode::RPM) {
+        // В режимах duty и speed скорость задаётся через калибровку: duty = motor_rps / max_rps (в speed это
+        // прямая связь, остальное добирает регулятор).
         handler->setMaxRps(positiveDouble(jp, "max_rps", jscope, std::numeric_limits<double>::quiet_NaN()));
       } else if (jp.count("max_rps") != 0) {
         RCLCPP_INFO(logger(), "%s: max_rps is not used in rpm mode", jscope.c_str());
@@ -229,6 +281,8 @@ CallbackReturn VescSystemHardwareInterface::on_activate(const rclcpp_lifecycle::
   std::fill(cmd_velocities_.begin(), cmd_velocities_.end(), 0.0);
   for (const auto& name : command_interfaces_) set_command(name, 0.0);
   std::fill(last_nonzero_cmd_time_.begin(), last_nonzero_cmd_time_.end(), std::nullopt);
+  for (auto& regulator : regulators_) regulator.reset();
+  std::fill(saturated_for_s_.begin(), saturated_for_s_.end(), 0.0);
   motors_relaxed_ = false;
   // Возраст статусов считается не раньше активации: VESC, который ещё не успел прислать STATUS, получает
   // status_timeout на первый пакет, а не стоп с первого же цикла.
@@ -343,8 +397,9 @@ return_type VescSystemHardwareInterface::read(const rclcpp::Time&, const rclcpp:
   return return_type::OK;
 }
 
-return_type VescSystemHardwareInterface::write(const rclcpp::Time& time, const rclcpp::Duration&) {
+return_type VescSystemHardwareInterface::write(const rclcpp::Time& time, const rclcpp::Duration& period) {
   bool all_idle = true;
+  const double dt = period.seconds();
   // Статусы молчат — ноль всем колёсам: дальше та же логика, что у нулевой команды (явные нули до таймаута команд,
   // потом тишина). Не return_type::ERROR: в ros2_control 6 компонент ушёл бы в ERROR до ручного перезапуска.
   const bool stopped = watchStatuses(std::chrono::steady_clock::now());
@@ -360,16 +415,29 @@ return_type VescSystemHardwareInterface::write(const rclcpp::Time& time, const r
     }
     if (stopped) cmd = 0.0;
 
+    const bool regulated = control_mode_ == ControlMode::SPEED;
     if (std::abs(cmd) > kZeroVelocityThreshold) {
       last_nonzero_cmd_time_[i] = time;
-      handlers_[i]->sendVelocity(cmd);
+      if (regulated) {
+        handlers_[i]->sendDuty(regulatedDuty(i, cmd, dt));
+      } else {
+        handlers_[i]->sendVelocity(cmd);
+      }
       all_idle = false;
-    } else if (commandedRecently(i, time)) {
-      // Недавно двигались: шлём явный ноль, чтобы VESC тормозил, а не ждал своего таймаута.
-      handlers_[i]->sendVelocity(0.0);
-      all_idle = false;
+    } else {
+      // Нулевая команда (и стоп сторожа статусов): регулятор забывает поправку — на стоящем роботе она не копится,
+      // следующий старт идёт от одной калибровки.
+      if (regulated) {
+        regulators_[i].reset();
+        saturated_for_s_[i] = 0.0;
+      }
+      if (commandedRecently(i, time)) {
+        // Недавно двигались: шлём явный ноль, чтобы VESC тормозил, а не ждал своего таймаута.
+        handlers_[i]->sendVelocity(0.0);
+        all_idle = false;
+      }
+      // Иначе таймаут истёк: ничего не отправляем, VESC по своему таймауту отпускает мотор.
     }
-    // Иначе таймаут истёк: ничего не отправляем, VESC по своему таймауту отпускает мотор.
   }
 
   if (all_idle != motors_relaxed_) {
@@ -381,6 +449,33 @@ return_type VescSystemHardwareInterface::write(const rclcpp::Time& time, const r
     }
   }
   return return_type::OK;
+}
+
+double VescSystemHardwareInterface::speedAtFullDuty(std::size_t i) const {
+  double scale = 1.0;
+  if (max_rps_voltage_ > 0.0 && hw_battery_voltage_ > 0.0) {
+    scale = std::clamp(hw_battery_voltage_ / max_rps_voltage_, kMinVoltageScale, kMaxVoltageScale);
+  }
+  return handlers_[i]->wheelSpeedAtFullDuty() * scale;
+}
+
+double VescSystemHardwareInterface::regulatedDuty(std::size_t i, double cmd, double dt) {
+  // Скорость — прямо из обработчика: STATUS мог прийти уже после read() этого цикла.
+  const double measured = handlers_[i]->getVelocityRadPerSec();
+  const double duty = regulators_[i].update(cmd, measured, speedAtFullDuty(i), dt);
+
+  const double step = std::isfinite(dt) && dt > 0.0 ? dt : 0.0;
+  since_report_s_[i] = std::min(since_report_s_[i] + step, kSaturationReportEvery);
+  saturated_for_s_[i] = regulators_[i].saturated() ? saturated_for_s_[i] + step : 0.0;
+  if (saturated_for_s_[i] >= kSaturationReportAfter && since_report_s_[i] >= kSaturationReportEvery) {
+    since_report_s_[i] = 0.0;
+    RCLCPP_WARN(logger(),
+                "[%s] speed regulator at its limit (+%.3f duty) for %.1f s: wheel at %.2f of %.2f rad/s commanded "
+                "(stiff or blocked wheel, overload, or max_rps too high)",
+                handlers_[i]->getLabel().c_str(), std::abs(regulators_[i].integral()), saturated_for_s_[i], measured,
+                cmd);
+  }
+  return duty;
 }
 
 bool VescSystemHardwareInterface::watchStatuses(SteadyTime now) {

@@ -22,6 +22,7 @@ add_library(vesc_hardware_interface SHARED
   src/message_translator.cpp
   src/vesc_handler.cpp
   src/vesc_system_hardware_interface.cpp
+  src/wheel_speed_regulator.cpp
 )
 target_include_directories(vesc_hardware_interface PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -62,6 +63,11 @@ if(BUILD_TESTING)
 
   ament_add_gtest(test_vesc_handler test/test_vesc_handler.cpp)
   target_link_libraries(test_vesc_handler vesc_hardware_interface)
+
+  # Регулятор скорости колеса (режим speed, krikz/rob_box_project#6733) на модели колеса: первый порядок с
+  # запаздыванием, сухое трение, шум eRPM — без ROS и железа.
+  ament_add_gtest(test_wheel_speed_regulator test/test_wheel_speed_regulator.cpp)
+  target_link_libraries(test_wheel_speed_regulator vesc_hardware_interface)
 
   # Цикл ros2_control на собранном ResourceManager с подменённой шиной: configure → activate, read()/write(),
   # команда → кадр CAN, телеметрия → состояния, NaN → 0, таймаут команд, стоп при деактивации, сторож статусов VESC
