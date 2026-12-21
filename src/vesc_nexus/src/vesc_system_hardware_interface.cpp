@@ -1,9 +1,12 @@
 #include "vesc_nexus/vesc_system_hardware_interface.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <initializer_list>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -114,6 +117,9 @@ CallbackReturn VescSystemHardwareInterface::on_init(
 
     const double gear_ratio = positiveDouble(hw, "gear_ratio", scope, 1.0);
     command_timeout_ = positiveDouble(hw, "command_timeout", scope, 0.5);
+    // Сторож статусов (#6619): VESC шлют STATUS ~50 Гц, 0.1 с — около пяти пропусков подряд.
+    status_timeout_ = positiveDouble(hw, "status_timeout", scope, 0.1);
+    status_recovery_ = positiveDouble(hw, "status_recovery", scope, 0.5);
 
     double min_duty = 0.0;
     if (const auto it = hw.find("min_duty"); it != hw.end()) {
@@ -123,6 +129,8 @@ CallbackReturn VescSystemHardwareInterface::on_init(
 
     RCLCPP_INFO(logger(), "can_interface=%s control_mode=%s gear_ratio=%.3f min_duty=%.3f command_timeout=%.2fs",
                 can_name.c_str(), modeName(mode), gear_ratio, min_duty, command_timeout_);
+    RCLCPP_INFO(logger(), "status_timeout=%.3fs status_recovery=%.2fs: no VESC status for longer stops every wheel",
+                status_timeout_, status_recovery_);
 
     can_ = makeCanInterface(can_name);
     can_->setReceiveCallback([this](const can_frame& frame) {
@@ -143,6 +151,11 @@ CallbackReturn VescSystemHardwareInterface::on_init(
     hw_efforts_.assign(n, 0.0);
     cmd_velocities_.assign(n, 0.0);
     last_nonzero_cmd_time_.assign(n, std::nullopt);
+    {
+      std::lock_guard<std::mutex> lock(status_mutex_);
+      status_age_s_.assign(n, std::numeric_limits<double>::quiet_NaN());
+      status_fail_stop_ = false;
+    }
     position_interfaces_.clear();
     velocity_interfaces_.clear();
     effort_interfaces_.clear();
@@ -207,12 +220,25 @@ CallbackReturn VescSystemHardwareInterface::on_activate(const rclcpp_lifecycle::
   for (const auto& name : command_interfaces_) set_command(name, 0.0);
   std::fill(last_nonzero_cmd_time_.begin(), last_nonzero_cmd_time_.end(), std::nullopt);
   motors_relaxed_ = false;
+  // Возраст статусов считается не раньше активации: VESC, который ещё не успел прислать STATUS, получает
+  // status_timeout на первый пакет, а не стоп с первого же цикла.
+  activated_at_ = std::chrono::steady_clock::now();
+  all_fresh_since_.reset();
+  fail_stop_ = false;
+  {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    std::fill(status_age_s_.begin(), status_age_s_.end(), 0.0);
+    status_fail_stop_ = false;
+  }
   RCLCPP_INFO(logger(), "Activated: %zu VESC on %s", handlers_.size(), can_->name().c_str());
   return CallbackReturn::SUCCESS;
 }
 
 CallbackReturn VescSystemHardwareInterface::on_deactivate(const rclcpp_lifecycle::State&) {
   stopAllMotors();
+  std::lock_guard<std::mutex> lock(status_mutex_);
+  std::fill(status_age_s_.begin(), status_age_s_.end(), std::numeric_limits<double>::quiet_NaN());
+  status_fail_stop_ = false;
   return CallbackReturn::SUCCESS;
 }
 
@@ -306,6 +332,9 @@ return_type VescSystemHardwareInterface::read(const rclcpp::Time&, const rclcpp:
 
 return_type VescSystemHardwareInterface::write(const rclcpp::Time& time, const rclcpp::Duration&) {
   bool all_idle = true;
+  // Статусы молчат — ноль всем колёсам: дальше та же логика, что у нулевой команды (явные нули до таймаута команд,
+  // потом тишина). Не return_type::ERROR: в ros2_control 6 компонент ушёл бы в ERROR до ручного перезапуска.
+  const bool stopped = watchStatuses(std::chrono::steady_clock::now());
 
   for (size_t i = 0; i < handlers_.size(); ++i) {
     double& cmd = cmd_velocities_[i];
@@ -316,6 +345,7 @@ return_type VescSystemHardwareInterface::write(const rclcpp::Time& time, const r
       cmd = 0.0;
       set_command(command_interfaces_[i], 0.0);
     }
+    if (stopped) cmd = 0.0;
 
     if (std::abs(cmd) > kZeroVelocityThreshold) {
       last_nonzero_cmd_time_[i] = time;
@@ -336,6 +366,99 @@ return_type VescSystemHardwareInterface::write(const rclcpp::Time& time, const r
     } else {
       RCLCPP_INFO(logger(), "Motors active (%.2fs command timeout armed)", command_timeout_);
     }
+  }
+  return return_type::OK;
+}
+
+bool VescSystemHardwareInterface::watchStatuses(SteadyTime now) {
+  std::size_t worst = handlers_.size();
+  double worst_age = 0.0;
+  std::unique_lock<std::mutex> lock(status_mutex_, std::try_to_lock);  // цикл не ждёт таймер публикации
+  for (std::size_t i = 0; i < handlers_.size(); ++i) {
+    const auto last = handlers_[i]->lastStatusTime();
+    const SteadyTime since = (last && *last > activated_at_) ? *last : activated_at_;
+    const double age = std::chrono::duration<double>(now - since).count();
+    if (lock.owns_lock() && i < status_age_s_.size()) status_age_s_[i] = age;
+    if (age > status_timeout_ && age > worst_age) {
+      worst = i;
+      worst_age = age;
+    }
+  }
+
+  if (worst < handlers_.size()) {
+    all_fresh_since_.reset();
+    if (!fail_stop_) {
+      fail_stop_ = true;
+      RCLCPP_ERROR(logger(),
+                   "No status from VESC %s (CAN id %d) for %.0f ms > %.0f ms: zero to every wheel until all VESC "
+                   "report for %.1f s",
+                   handlers_[worst]->getLabel().c_str(), handlers_[worst]->getCanId(), worst_age * 1000.0,
+                   status_timeout_ * 1000.0, status_recovery_);
+    }
+  } else if (fail_stop_) {
+    if (!all_fresh_since_) all_fresh_since_ = now;
+    if (std::chrono::duration<double>(now - *all_fresh_since_).count() >= status_recovery_) {
+      fail_stop_ = false;
+      all_fresh_since_.reset();
+      RCLCPP_WARN(logger(), "All VESC statuses are back for %.1f s: wheel commands resume", status_recovery_);
+    }
+  }
+  if (lock.owns_lock()) status_fail_stop_ = fail_stop_;
+  return fail_stop_;
+}
+
+// ─── HardwareStatus (#6619) ─────────────────────────────────────────────────
+
+CallbackReturn VescSystemHardwareInterface::init_hardware_status_message(
+    control_msgs::msg::HardwareStatus& msg_template) {
+  const auto& info = get_hardware_info();
+  msg_template.hardware_id = info.name;
+  msg_template.hardware_device_states.resize(info.joints.size());
+  for (std::size_t i = 0; i < info.joints.size(); ++i) {
+    const auto& joint = info.joints[i];
+    auto& device = msg_template.hardware_device_states[i];
+    device.device_id = joint.name;
+    device.hardware_status.resize(1);
+    auto& generic = device.hardware_status[0];
+    generic.manufacturer = "VESC";
+    const auto can_id = joint.parameters.find("can_id");
+    generic.model = "CAN id " + (can_id == joint.parameters.end() ? std::string("?") : can_id->second);
+    generic.state_details.resize(2);
+    generic.state_details[0].key = "status_age_ms";
+    generic.state_details[1].key = "fail_stop";
+  }
+  return CallbackReturn::SUCCESS;
+}
+
+return_type VescSystemHardwareInterface::update_hardware_status_message(control_msgs::msg::HardwareStatus& msg) {
+  using control_msgs::msg::GenericHardwareState;
+  std::lock_guard<std::mutex> lock(status_mutex_);
+  const std::size_t n = std::min(msg.hardware_device_states.size(), status_age_s_.size());
+  for (std::size_t i = 0; i < n; ++i) {
+    auto& states = msg.hardware_device_states[i].hardware_status;
+    if (states.empty() || states[0].state_details.size() < 2) continue;
+    auto& generic = states[0];
+    const double age = status_age_s_[i];
+    char age_text[32];
+    if (std::isnan(age)) {
+      // Компонент не активен: возраста нет, судить не о чем.
+      generic.health_status = GenericHardwareState::HEALTH_UNKNOWN;
+      generic.connectivity_status = GenericHardwareState::CONNECT_UNKNOWN;
+      generic.error_domain.clear();
+      std::snprintf(age_text, sizeof(age_text), "nan");
+    } else {
+      const bool silent = age > status_timeout_;
+      generic.health_status = silent ? GenericHardwareState::HEALTH_ERROR : GenericHardwareState::HEALTH_OK;
+      generic.connectivity_status = silent ? GenericHardwareState::CONNECT_DOWN : GenericHardwareState::CONNECT_UP;
+      if (silent) {
+        generic.error_domain.assign(1, GenericHardwareState::ERROR_HW);
+      } else {
+        generic.error_domain.clear();
+      }
+      std::snprintf(age_text, sizeof(age_text), "%.0f", age * 1000.0);
+    }
+    generic.state_details[0].value = age_text;
+    generic.state_details[1].value = status_fail_stop_ ? "true" : "false";
   }
   return return_type::OK;
 }

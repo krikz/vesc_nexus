@@ -21,6 +21,8 @@
 - Учёт редуктора (`gear_ratio`) и в командах, и в обратной связи.
 - Состояние по каждому колесу: `position` (рад), `velocity` (рад/с), `effort` (А); общее `battery/voltage` (В).
 - Таймаут команд: после `command_timeout` секунд нулевой скорости фреймы не отправляются и VESC отпускает мотор.
+- Сторож статусов: любой VESC молчит дольше `status_timeout` — ноль всем колёсам, назад после `status_recovery`
+  ровных статусов у всех; состояние каждого VESC — в `control_msgs/HardwareStatus` (`~/hardware_status`).
 - Строгая проверка конфигурации при загрузке: неверный параметр — понятная ошибка, а не тихая подмена значения.
 - Защита от NaN/Inf в командах и телеметрии, потокобезопасный обмен между потоком CAN и циклом управления.
 - Инструменты калибровки и ручной проверки на python-can, работающие без ROS.
@@ -114,6 +116,9 @@ cd src/vesc_nexus && python3 -m pytest -v
     <param name="gear_ratio">2.17</param>         <!-- motor_rps / wheel_rps -->
     <param name="min_duty">0.05</param>           <!-- только для duty -->
     <param name="command_timeout">0.5</param>     <!-- с -->
+    <param name="status_timeout">0.1</param>      <!-- с: VESC молчит дольше — ноль всем колёсам -->
+    <param name="status_recovery">0.5</param>     <!-- с ровных статусов до возврата -->
+    <param name="status_publish_rate">1.0</param> <!-- Гц, ~/hardware_status (ros2_control) -->
   </hardware>
 
   <joint name="left_front_wheel_joint">
@@ -138,6 +143,9 @@ cd src/vesc_nexus && python3 -m pytest -v
 | `gear_ratio` | нет | `1.0` | Передаточное число редуктора, `> 0`. Применяется к командам и обратной связи. |
 | `min_duty` | нет | `0.0` | Минимальный duty для срыва с места, `[0, 1)`. Только `duty`. |
 | `command_timeout` | нет | `0.5` | Секунды нулевой команды, после которых фреймы не отправляются. |
+| `status_timeout` | нет | `0.1` | Секунды без STATUS от любого VESC, после которых всем колёсам уходит ноль (VESC шлют ~50 Гц: 0.1 с — около пяти пропусков). |
+| `status_recovery` | нет | `0.5` | Секунды ровных статусов у всех VESC, после которых команды снова исполняются. |
+| `status_publish_rate` | нет | `0` | Параметр ros2_control: частота `control_msgs/HardwareStatus` в `~/hardware_status`, Гц; 0 — не публиковать. |
 
 ### Параметры `<joint>`
 
@@ -197,6 +205,15 @@ diff_drive_controller:
 - **Таймаут команд.** Пока от контроллера идёт ненулевая скорость — команды уходят каждый цикл.
   Когда скорость стала нулевой, ещё `command_timeout` секунд отправляется явный ноль (VESC тормозит),
   затем отправка прекращается и VESC по своему таймауту отпускает мотор. Переходы логируются один раз.
+- **Сторож статусов.** Возраст последнего STATUS каждого VESC (не раньше активации: на первый пакет даётся
+  `status_timeout`). Если любой молчит дольше `status_timeout` (обрыв CAN, VESC без питания), `write()` исполняет
+  ноль на всех колёсах — по правилам таймаута команд: явные нули, потом тишина; команда в интерфейсе остаётся
+  контроллеру. В журнале одна строка ERROR (какой VESC, сколько мс). Назад — после `status_recovery` ровных
+  статусов у всех, строка WARN. `read()`/`write()` при этом возвращают `OK`: `ERROR` перевёл бы компонент в ERROR
+  до ручного перезапуска. Без сторожа VESC держит последнюю команду до своего `timeout_msec` (1 с у Rob Box).
+- **HardwareStatus.** При `status_publish_rate > 0` ros2_control публикует `control_msgs/HardwareStatus`: устройство
+  на joint (`device_id` — имя joint, `model` — `CAN id N`), `health_status` OK/ERROR и `connectivity_status`
+  UP/DOWN по возрасту статусов, `state_details`: `status_age_ms`, `fail_stop`. Пока компонент не активен — UNKNOWN.
 - **Напряжение батареи.** Минимум среди VESC, приславших ненулевое напряжение; пока не прислал никто — держится прошлое значение.
 - **Позиция.** Интегрируется по реальным интервалам между STATUS-пакетами; интервалы длиннее 0.5 с (пауза, потеря связи) не учитываются.
 - **Телеметрия.** Фреймы с 11-битным ID, от чужих VESC и неизвестных пакетов игнорируются; короткие фреймы отбрасываются.
@@ -219,6 +236,7 @@ ip -details -statistics link show can0        # state UP, ERROR-ACTIVE, нет b
 candump can0                                  # 00000931 = пакет 0x09 (STATUS) от VESC 0x31 (49)
 ros2 control list_hardware_components -v      # VescSystem: active, интерфейсы available/claimed
 ros2 topic echo /joint_states                 # velocity ≠ 0 при вращении колёс
+ros2 topic echo /vescsystem/hardware_status   # при status_publish_rate > 0: health, связь, возраст статусов
 ```
 
 | Симптом | Причина и решение |
@@ -227,6 +245,7 @@ ros2 topic echo /joint_states                 # velocity ≠ 0 при враще
 | `CAN interface 'can0' not found` | Интерфейс не поднят: `sudo ip link set can0 up type can bitrate 500000`. |
 | `write('can0') failed: No buffer space available` | Нет терминаторов 120 Ом, VESC обесточены или не отвечают (ACK). |
 | `velocity` в `/joint_states` всегда 0 | VESC не шлют STATUS: включите CAN Status Message Mode и проверьте VESC ID в `candump`. |
+| `No status from VESC … zero to every wheel` | Нет STATUS от этого VESC дольше `status_timeout`: питание VESC, разъём CAN, VESC ID; колёса стоят, пока статусы не вернутся на `status_recovery`. |
 | `battery/voltage` всегда 0 | Не включён STATUS_5 (режим `CAN_STATUS_1_2_3_4_5`). |
 | Робот едет быстрее/медленнее команды | Неверный `gear_ratio` или `max_rps`; см. «Калибровка». |
 | Дрожание на малых оборотах в режиме `rpm` | Настройте PID скорости в VESC Tool или вернитесь к `duty` с `min_duty`. |

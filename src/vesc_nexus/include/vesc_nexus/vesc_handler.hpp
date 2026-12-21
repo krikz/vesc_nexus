@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 
 #include <vesc_msgs/msg/vesc_state.hpp>
@@ -58,6 +59,8 @@ public:
   double getVelocityRadPerSec() const;
   /// Накопленный угол колеса, рад: интеграл скорости по реальным интервалам между STATUS-пакетами.
   double getAccumulatedPosition() const;
+  /// Когда пришёл последний STATUS (STATUS_1), по steady-часам потока приёма; пусто — ещё ни одного (#6619).
+  std::optional<std::chrono::steady_clock::time_point> lastStatusTime() const;
 
 private:
   /// Обороты мотора в секунду для заданной скорости колеса.

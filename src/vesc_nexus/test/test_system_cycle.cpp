@@ -5,6 +5,11 @@
 // исключений из set_state()/get_command(), команда скорости → кадр SET_DUTY с тем же duty, что у одиночного
 // VescHandler, телеметрия → состояния joint и battery/voltage, NaN → явный ноль, тишина после таймаута команд,
 // стоп при деактивации. Параметры — как у робота (rob_box_ros2_control.xacro, sim:=false).
+//
+// Живые VESC шлют STATUS ~50 Гц: каждый цикл стенда повторяет последний STATUS каждого «живого» VESC. Сторож
+// статусов (#6619): VESC замолчал дольше status_timeout (0,1 с) — ноль всем колёсам и HardwareStatus ERROR у него,
+// назад — после status_recovery (0,5 с) ровных статусов у всех; VESC, не приславший ни одного STATUS, получает
+// status_timeout от активации.
 #include <gtest/gtest.h>
 
 #include <linux/can.h>
@@ -16,11 +21,14 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include <control_msgs/msg/generic_hardware_state.hpp>
+#include <control_msgs/msg/hardware_status.hpp>
 #include <hardware_interface/component_parser.hpp>
 #include <hardware_interface/loaned_command_interface.hpp>
 #include <hardware_interface/loaned_state_interface.hpp>
@@ -48,6 +56,8 @@ constexpr double kMaxRps = 16.1772;
 constexpr int kPoles = 30;
 constexpr double kCommandTimeout = 0.2;  // с; у робота 0.5 (по умолчанию), здесь короче, чтобы тест шёл быстро
 constexpr int kCycles = 250;             // 5 с работы на 50 Гц
+constexpr double kStatusTimeout = 0.1;   // с, умолчание драйвера (#6619)
+constexpr double kStatusRecovery = 0.5;  // с, умолчание драйвера (#6619)
 
 // joint → VESC ID на шине, как в rob_box_ros2_control.xacro.
 const std::map<std::string, uint8_t> kJoints = {
@@ -68,7 +78,7 @@ std::string jointXml(const std::string& name, uint8_t can_id) {
          "</joint>";
 }
 
-std::string robotUrdf() {
+std::string robotUrdf(const std::string& extra_hardware_params = "") {
   std::string urdf =
     "<?xml version=\"1.0\"?><robot name=\"vesc_cycle_test\"><link name=\"base_link\"/>";
   for (const auto& [joint, can_id] : kJoints) {
@@ -83,8 +93,8 @@ std::string robotUrdf() {
           "<param name=\"gear_ratio\">2.87742</param>"
           "<param name=\"min_duty\">0.05</param>"
           "<param name=\"control_mode\">duty</param>"
-          "<param name=\"command_timeout\">" + std::to_string(kCommandTimeout) + "</param>"
-          "</hardware>";
+          "<param name=\"command_timeout\">" + std::to_string(kCommandTimeout) + "</param>" +
+          extra_hardware_params + "</hardware>";
   for (const auto& [joint, can_id] : kJoints) urdf += jointXml(joint, can_id);
   urdf += "</ros2_control></robot>";
   return urdf;
@@ -137,6 +147,14 @@ private:
 class TestableVesc : public vesc_nexus::VescSystemHardwareInterface {
 public:
   explicit TestableVesc(std::shared_ptr<FakeBus> bus) : bus_(std::move(bus)) {}
+
+  /// Сообщение HardwareStatus, как его собрал бы таймер публикации ros2_control: шаблон, потом значения.
+  control_msgs::msg::HardwareStatus statusMessage() {
+    control_msgs::msg::HardwareStatus msg;
+    EXPECT_EQ(init_hardware_status_message(msg), hardware_interface::CallbackReturn::SUCCESS);
+    EXPECT_EQ(update_hardware_status_message(msg), hardware_interface::return_type::OK);
+    return msg;
+  }
 
 protected:
   std::unique_ptr<vesc_nexus::CanInterface> makeCanInterface(const std::string& name) override {
@@ -231,7 +249,37 @@ protected:
     params.hardware_info = infos[0];
     params.clock = clock_;
     params.logger = rclcpp::get_logger(kComponent);
-    rm_->import_component(std::make_unique<TestableVesc>(bus_), params);
+    auto component = std::make_unique<TestableVesc>(bus_);
+    vesc_ = component.get();  // владеет ResourceManager, он живёт весь тест
+    rm_->import_component(std::move(component), params);
+
+    for (const auto& [joint, can_id] : kJoints) {
+      (void)joint;
+      last_status_[can_id] = statusFrame(can_id, 0, 0);
+      alive_.insert(can_id);
+    }
+  }
+
+  /// STATUS от VESC: запоминается и дальше повторяется каждым циклом, пока VESC «жив».
+  void status(uint8_t can_id, int32_t erpm, int16_t current_x10) {
+    last_status_[can_id] = statusFrame(can_id, erpm, current_x10);
+    bus_->receive(last_status_[can_id]);
+  }
+
+  /// Живые VESC шлют STATUS ~50 Гц — по пакету на цикл стенда.
+  void heartbeat() {
+    for (const auto& [can_id, frame] : last_status_) {
+      if (alive_.count(can_id) != 0) bus_->receive(frame);
+    }
+  }
+
+  /// Циклы на 50 Гц в течение seconds — с живыми статусами, как у робота.
+  void runFor(double seconds) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+    while (std::chrono::steady_clock::now() < end) {
+      cycle();
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
   }
 
   return_type setState(uint8_t id, const std::string& label) {
@@ -262,6 +310,7 @@ protected:
 
   /// Один цикл controller_manager: read(), затем write(). Ни один не должен вернуть ошибку.
   void cycle() {
+    heartbeat();
     const auto period = rclcpp::Duration::from_seconds(0.02);
     const auto read = rm_->read(clock_->now(), period);
     ASSERT_EQ(read.result, return_type::OK) << "read() failed: " << read.failed_hardware_names.size();
@@ -279,7 +328,10 @@ protected:
   std::shared_ptr<FakeBus> bus_;
   rclcpp::Clock::SharedPtr clock_;
   std::unique_ptr<hardware_interface::ResourceManager> rm_;
+  TestableVesc* vesc_{nullptr};
   std::map<std::string, hardware_interface::LoanedCommandInterface> commands_;
+  std::map<uint8_t, can_frame> last_status_;
+  std::set<uint8_t> alive_;
 };
 
 TEST_F(VescSystemCycle, InterfacesAreTheSameAsBeforeTheLyricalPort) {
@@ -321,7 +373,7 @@ TEST_F(VescSystemCycle, TelemetryBecomesJointStatesAndBatteryVoltage) {
   int16_t voltage_x10 = 252;
   for (const auto& [joint, can_id] : kJoints) {
     (void)joint;
-    bus_->receive(statusFrame(can_id, 1500, 25));       // 1500 ERPM, 2.5 А
+    status(can_id, 1500, 25);                            // 1500 ERPM, 2.5 А
     bus_->receive(status5Frame(can_id, voltage_x10--));  // 25.2, 25.1, 25.0, 24.9 В
   }
   cycle();
@@ -384,6 +436,166 @@ TEST_F(VescSystemCycle, DeactivationStopsEveryMotor) {
   const auto sent = byVesc(bus_->take());
   ASSERT_EQ(sent.size(), kJoints.size());
   for (const auto& [id, frame] : sent) EXPECT_EQ(int32Of(frame), 0) << "VESC " << int(id);
+}
+
+// ─── Сторож статусов VESC (#6619) ───────────────────────────────────────────
+
+using control_msgs::msg::GenericHardwareState;
+
+/// Все кадры — нулевой duty (явный ноль или ничего).
+void expectNoDrive(const std::vector<can_frame>& frames, const std::string& when) {
+  for (const auto& frame : frames) {
+    EXPECT_EQ(int32Of(frame), 0) << when << ": VESC " << int(vesc_nexus::vescIdFromCanId(frame.can_id));
+  }
+}
+
+TEST_F(VescSystemCycle, SilentVescStopsEveryWheelAndIsReportedInHardwareStatus) {
+  activate();
+  setAll(2.0);
+  runFor(0.2);
+  ASSERT_FALSE(vesc_->statusFailStop());
+  bus_->take();
+
+  // left_rear (81) замолчал: обрыв CAN или VESC без питания.
+  alive_.erase(81);
+  std::this_thread::sleep_for(std::chrono::duration<double>(kStatusTimeout + 0.05));
+  cycle();
+  EXPECT_TRUE(vesc_->statusFailStop());
+  const auto sent = byVesc(bus_->take());
+  ASSERT_EQ(sent.size(), kJoints.size()) << "явный ноль каждому колесу, не только молчащему";
+  for (const auto& [id, frame] : sent) EXPECT_EQ(int32Of(frame), 0) << "VESC " << int(id);
+  // Команду контроллера драйвер не переписывает — только не исполняет.
+  EXPECT_EQ(commands_.at("left_rear_wheel_joint").get_optional<double>().value_or(0.0), 2.0);
+
+  const auto msg = vesc_->statusMessage();
+  ASSERT_EQ(msg.hardware_device_states.size(), kJoints.size());
+  for (const auto& device : msg.hardware_device_states) {
+    ASSERT_EQ(device.hardware_status.size(), 1u) << device.device_id;
+    const auto& generic = device.hardware_status[0];
+    const bool silent = device.device_id == "left_rear_wheel_joint";
+    EXPECT_EQ(generic.health_status, silent ? GenericHardwareState::HEALTH_ERROR : GenericHardwareState::HEALTH_OK)
+      << device.device_id;
+    EXPECT_EQ(generic.connectivity_status,
+              silent ? GenericHardwareState::CONNECT_DOWN : GenericHardwareState::CONNECT_UP)
+      << device.device_id;
+    ASSERT_EQ(generic.state_details.size(), 2u);
+    EXPECT_EQ(generic.state_details[1].key, "fail_stop");
+    EXPECT_EQ(generic.state_details[1].value, "true") << device.device_id;
+  }
+}
+
+TEST_F(VescSystemCycle, WheelsResumeOnlyAfterStatusesAreBackForTheRecoveryTime) {
+  activate();
+  setAll(2.0);
+  runFor(0.1);
+  alive_.erase(94);
+  std::this_thread::sleep_for(std::chrono::duration<double>(kStatusTimeout + 0.05));
+  cycle();
+  ASSERT_TRUE(vesc_->statusFailStop());
+
+  // Статусы вернулись: до status_recovery колёса стоят — явные нули до таймаута команд, потом тишина.
+  alive_.insert(94);
+  const auto back = std::chrono::steady_clock::now();
+  bus_->take();
+  runFor(kStatusRecovery - 0.2);
+  EXPECT_TRUE(vesc_->statusFailStop()) << "назад не раньше status_recovery ровных статусов";
+  expectNoDrive(bus_->take(), "до status_recovery");
+
+  while (std::chrono::steady_clock::now() - back < std::chrono::duration<double>(kStatusRecovery + 0.1)) {
+    cycle();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  EXPECT_FALSE(vesc_->statusFailStop());
+  bus_->take();
+  cycle();
+  const auto sent = byVesc(bus_->take());
+  ASSERT_EQ(sent.size(), kJoints.size());
+  for (const auto& [id, frame] : sent) {
+    EXPECT_EQ(int32Of(frame), int32Of(expectedDutyFrame(id, 2.0))) << "VESC " << int(id) << ": команда снова идёт";
+  }
+  for (const auto& device : vesc_->statusMessage().hardware_device_states) {
+    EXPECT_EQ(device.hardware_status[0].health_status, GenericHardwareState::HEALTH_OK) << device.device_id;
+    EXPECT_EQ(device.hardware_status[0].state_details[1].value, "false") << device.device_id;
+  }
+}
+
+TEST_F(VescSystemCycle, StatusFlickerShorterThanRecoveryKeepsTheStop) {
+  activate();
+  setAll(2.0);
+  runFor(0.1);
+  alive_.erase(49);
+  std::this_thread::sleep_for(std::chrono::duration<double>(kStatusTimeout + 0.05));
+  cycle();
+  ASSERT_TRUE(vesc_->statusFailStop());
+  bus_->take();
+
+  // 0,3 с статусов, снова тишина, снова 0,3 с: ровных 0,5 с подряд не было — стоп держится.
+  alive_.insert(49);
+  runFor(0.3);
+  alive_.erase(49);
+  std::this_thread::sleep_for(std::chrono::duration<double>(kStatusTimeout + 0.05));
+  cycle();
+  alive_.insert(49);
+  runFor(0.3);
+  EXPECT_TRUE(vesc_->statusFailStop());
+  expectNoDrive(bus_->take(), "мигание статусов");
+}
+
+TEST_F(VescSystemCycle, VescThatNeverReportedStopsTheWheelsAfterTheTimeoutFromActivation) {
+  alive_.erase(124);  // right_rear не прислал ни одного STATUS
+  activate();
+  bus_->take();
+  setAll(2.0);
+  cycle();  // сразу после активации — в пределах status_timeout: VESC ещё может не успеть
+  EXPECT_FALSE(vesc_->statusFailStop());
+  EXPECT_GT(int32Of(byVesc(bus_->take()).at(124)), 0);
+
+  std::this_thread::sleep_for(std::chrono::duration<double>(kStatusTimeout + 0.05));
+  cycle();
+  EXPECT_TRUE(vesc_->statusFailStop());
+  const auto sent = byVesc(bus_->take());
+  ASSERT_EQ(sent.size(), kJoints.size());
+  for (const auto& [id, frame] : sent) EXPECT_EQ(int32Of(frame), 0) << "VESC " << int(id);
+}
+
+TEST_F(VescSystemCycle, HardwareStatusListsEveryVescAndIsUnknownUntilActive) {
+  auto msg = vesc_->statusMessage();
+  EXPECT_EQ(msg.hardware_id, kComponent);
+  ASSERT_EQ(msg.hardware_device_states.size(), kJoints.size());
+  for (const auto& device : msg.hardware_device_states) {
+    ASSERT_EQ(kJoints.count(device.device_id), 1u) << device.device_id;
+    ASSERT_EQ(device.hardware_status.size(), 1u);
+    const auto& generic = device.hardware_status[0];
+    EXPECT_EQ(generic.manufacturer, "VESC");
+    EXPECT_EQ(generic.model, "CAN id " + std::to_string(kJoints.at(device.device_id)));
+    EXPECT_EQ(generic.health_status, GenericHardwareState::HEALTH_UNKNOWN) << "не активен — судить не о чем";
+    EXPECT_EQ(generic.state_details[0].key, "status_age_ms");
+  }
+
+  activate();
+  runFor(0.1);
+  msg = vesc_->statusMessage();
+  for (const auto& device : msg.hardware_device_states) {
+    const auto& generic = device.hardware_status[0];
+    EXPECT_EQ(generic.health_status, GenericHardwareState::HEALTH_OK) << device.device_id;
+    EXPECT_EQ(generic.connectivity_status, GenericHardwareState::CONNECT_UP) << device.device_id;
+    EXPECT_LT(std::stod(generic.state_details[0].value), kStatusTimeout * 1000.0) << device.device_id;
+    EXPECT_EQ(generic.state_details[1].value, "false");
+  }
+}
+
+TEST(VescSystemParameters, StatusTimeoutAndRecoveryMustBePositive) {
+  for (const std::string bad : {"<param name=\"status_timeout\">0</param>", "<param name=\"status_recovery\">-1</param>",
+                                "<param name=\"status_timeout\">abc</param>"}) {
+    const auto infos = hardware_interface::parse_control_resources_from_urdf(robotUrdf(bad));
+    ASSERT_EQ(infos.size(), 1u);
+    hardware_interface::HardwareComponentParams params;
+    params.hardware_info = infos[0];
+    params.clock = std::make_shared<rclcpp::Clock>(RCL_STEADY_TIME);
+    params.logger = rclcpp::get_logger(kComponent);
+    TestableVesc vesc(std::make_shared<FakeBus>());
+    EXPECT_EQ(vesc.init(params), hardware_interface::CallbackReturn::ERROR) << bad;
+  }
 }
 
 // controller_manager ros2_control 6 (Lyrical) ведёт цикл по steady-часам («Using Steady (Monotonic) clock for triggering

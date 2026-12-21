@@ -1,11 +1,15 @@
 // ros2_control SystemInterface для привода на VESC по CAN.
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
+
+#include <control_msgs/msg/hardware_status.hpp>
 
 #include <hardware_interface/hardware_info.hpp>
 #include <hardware_interface/system_interface.hpp>
@@ -39,6 +43,16 @@ public:
   hardware_interface::return_type read(const rclcpp::Time& time, const rclcpp::Duration& period) override;
   hardware_interface::return_type write(const rclcpp::Time& time, const rclcpp::Duration& period) override;
 
+  // Состояние VESC в control_msgs/HardwareStatus (ros2_control 6): по устройству на joint — здоровье, связь, возраст
+  // статусов. Публикует ros2_control в ~/hardware_status, если у <hardware> задан status_publish_rate (#6619).
+  // ros2_control зовёт init_* до on_init(): шаблон строится по HardwareInfo, а не по обработчикам VESC.
+  hardware_interface::CallbackReturn init_hardware_status_message(
+    control_msgs::msg::HardwareStatus& msg_template) override;
+  hardware_interface::return_type update_hardware_status_message(control_msgs::msg::HardwareStatus& msg) override;
+
+  /// Статусы какого-то VESC молчат дольше status_timeout: write() шлёт ноль всем колёсам (#6619).
+  bool statusFailStop() const { return fail_stop_; }
+
   /// Имя интерфейса напряжения батареи (минимум по VESC, В).
   static constexpr const char* kBatteryVoltageInterface = "battery/voltage";
 
@@ -48,9 +62,14 @@ protected:
   virtual std::unique_ptr<CanInterface> makeCanInterface(const std::string& name);
 
 private:
+  using SteadyTime = std::chrono::steady_clock::time_point;
+
   void stopAllMotors();
   /// Команда на joint i была ненулевой меньше command_timeout_ назад по часам write().
   bool commandedRecently(std::size_t i, const rclcpp::Time& now) const;
+  /// Сторож статусов (#6619): возраст STATUS каждого VESC на now (от активации, если статуса после неё не было),
+  /// вход в «стоп» и выход из него. true — сейчас стоп: все колёса получают ноль.
+  bool watchStatuses(SteadyTime now);
 
   std::unique_ptr<CanInterface> can_;
   std::vector<std::unique_ptr<VescHandler>> handlers_;
@@ -75,6 +94,19 @@ private:
   std::vector<std::optional<rclcpp::Time>> last_nonzero_cmd_time_;
   double command_timeout_{0.5};
   bool motors_relaxed_{false};
+
+  // Сторож статусов (#6619). VESC шлют STATUS ~50 Гц; нет статуса дольше status_timeout_ у любого — ноль всем колёсам,
+  // назад — после status_recovery_ ровных статусов у всех. Часы — steady, как у приёма CAN в VescHandler.
+  double status_timeout_{0.1};
+  double status_recovery_{0.5};
+  SteadyTime activated_at_{};
+  std::optional<SteadyTime> all_fresh_since_;
+  bool fail_stop_{false};
+
+  // Снимок для HardwareStatus: write() обновляет без ожидания (try_lock), таймер публикации ros2_control читает.
+  mutable std::mutex status_mutex_;
+  std::vector<double> status_age_s_;  // по joint; NaN — компонент не активен, возраста нет
+  bool status_fail_stop_{false};
 };
 
 }  // namespace vesc_nexus
