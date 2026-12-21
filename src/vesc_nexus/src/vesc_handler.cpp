@@ -142,4 +142,10 @@ double VescHandler::getAccumulatedPosition() const {
   return position_rad_;
 }
 
+std::optional<std::chrono::steady_clock::time_point> VescHandler::lastStatusTime() const {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  if (!have_status_) return std::nullopt;
+  return last_status_time_;
+}
+
 }  // namespace vesc_nexus

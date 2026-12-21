@@ -11,6 +11,7 @@ find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_lifecycle REQUIRED)
 find_package(hardware_interface REQUIRED)
+find_package(control_msgs REQUIRED)
 find_package(pluginlib REQUIRED)
 find_package(vesc_msgs REQUIRED)
 find_package(Threads REQUIRED)
@@ -33,6 +34,7 @@ target_link_libraries(vesc_hardware_interface
   hardware_interface::hardware_interface
   pluginlib::pluginlib
   vesc_msgs::vesc_msgs
+  ${control_msgs_TARGETS}
 )
 
 pluginlib_export_plugin_description_file(hardware_interface vesc_nexus_plugins.xml)
@@ -62,7 +64,8 @@ if(BUILD_TESTING)
   target_link_libraries(test_vesc_handler vesc_hardware_interface)
 
   # Цикл ros2_control на собранном ResourceManager с подменённой шиной: configure → activate, read()/write(),
-  # команда → кадр CAN, телеметрия → состояния, NaN → 0, таймаут команд, стоп при деактивации.
+  # команда → кадр CAN, телеметрия → состояния, NaN → 0, таймаут команд, стоп при деактивации, сторож статусов VESC
+  # (#6619: молчит VESC — ноль всем колёсам и HardwareStatus ERROR, назад после ровных статусов).
   ament_add_gtest(test_system_cycle test/test_system_cycle.cpp TIMEOUT 120)
   target_link_libraries(test_system_cycle
     vesc_hardware_interface
@@ -74,6 +77,6 @@ endif()
 
 ament_export_include_directories(include)
 ament_export_libraries(vesc_hardware_interface)
-ament_export_dependencies(rclcpp rclcpp_lifecycle hardware_interface pluginlib vesc_msgs)
+ament_export_dependencies(rclcpp rclcpp_lifecycle hardware_interface control_msgs pluginlib vesc_msgs)
 
 ament_package()
