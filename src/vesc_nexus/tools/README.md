@@ -17,6 +17,7 @@ sudo ip link set can0 up type can bitrate 500000
 | `position_control.py` | Ручная проверка позиционирования | Время отклика, удержание позиции |
 | `vesc_can.py` | Общий модуль протокола и шины | Используется всеми скриптами, покрыт тестами |
 | `read_app_timeout.py` | Таймаут команд в прошивке (`timeout_msec`, `timeout_brake_current`) — **только запрос настроек, без команд мотору** | JSON на VESC; `ros2-control` останавливать не нужно |
+| `read_mcconf.py` | Настройки мотора (`mc_configuration`): режим датчика FOC, таблица холлов, порог интерполяции, R/L/поток — **только запрос**, разбор по `confgenerator.c` прошивки | JSON на VESC; `ros2-control` останавливать не нужно |
 
 Во всех скриптах обороты **механические** (вал мотора): `rpm = ERPM / pole_pairs`,
 где `pole_pairs = число полюсов / 2`. Для моторов Rob Box (30 полюсов) `--pole-pairs 15`.
@@ -103,3 +104,22 @@ python3 position_control.py --vesc-id 49 --pole-pairs 15 --revolutions 5
 cd <repo>
 python3 -m pytest -v
 ```
+
+## read_mcconf.py
+
+```bash
+ssh ros2@<Main Pi> 'python3 - dump --ids 49 94 81 124' < read_mcconf.py > mcconf.jsonl   # нужен read_app_timeout.py рядом
+curl -O https://raw.githubusercontent.com/vedderb/bldc/release_6_05/confgenerator.c        # версия — из поля fw dump
+curl -O https://raw.githubusercontent.com/vedderb/bldc/release_6_05/confgenerator.h
+python3 read_mcconf.py decode mcconf.jsonl --confgenerator confgenerator.c --header confgenerator.h \
+    --fields motor_type foc_sensor_mode foc_hall_interp_erpm 'foc_hall_table[*]' foc_motor_flux_linkage
+```
+
+`dump` шлёт каждому VESC `COMM_FW_VERSION` и `COMM_GET_MCCONF` (кадр `PROCESS_SHORT_BUFFER`, как VESC Tool) и печатает
+сырой ответ в hex; длинный ответ (~480 байт) при потере кадра запрашивается ещё раз. `decode` разбирает его по
+`confgenerator_serialize_mcconf` той же версии прошивки: подпись `MCCONF_SIGNATURE` и длина должны сойтись до байта,
+и конфиг собирается обратно байт в байт — иначе ошибка. Исходник прошивки (GPL) в репозиторий не кладётся.
+
+Rob Box, 21.12.2026: прошивка 6.05, плата `60`; все четыре — FOC по датчикам Холла (`foc_sensor_mode` 2) с
+`foc_hall_interp_erpm` 150. Ниже 150 eRPM (≈ 0,04 м/с колеса) угол ротора — ступенями по 60°: колесо идёт рывками
+(krikz/rob_box_project#6733).
