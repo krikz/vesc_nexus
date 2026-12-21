@@ -54,6 +54,9 @@ public:
   /// Статусы какого-то VESC молчат дольше status_timeout: write() шлёт ноль всем колёсам (#6619).
   bool statusFailStop() const { return fail_stop_; }
 
+  /// Приоритет SCHED_FIFO потока приёма CAN по умолчанию: ниже цикла controller_manager (50).
+  static constexpr int kDefaultCanRxPriority = 49;
+
   /// Имя интерфейса напряжения батареи (минимум по VESC, В): режим sensor_name у battery_state_broadcaster.
   static constexpr const char* kBatteryVoltageInterface = "battery/voltage";
   /// То же напряжение под именем режима batteries у battery_state_broadcaster 6.x (Lyrical): он читает

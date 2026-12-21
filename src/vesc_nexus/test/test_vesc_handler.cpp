@@ -219,6 +219,33 @@ TEST_F(VescHandlerTest, PositionIntegratesBetweenStatusFrames) {
   EXPECT_LT(pos, omega * 0.5);
 }
 
+// Сторож статусов (#6619, krikz/rob_box_project#6714): жив по любому статусному пакету своего VESC.
+TEST_F(VescHandlerTest, AnyStatusPacketOfThisVescRefreshesTheStatusTime) {
+  EXPECT_FALSE(handler_->lastStatusTime().has_value());
+
+  can_frame status5{};
+  status5.can_id = ((static_cast<canid_t>(vesc_nexus::CAN_PACKET_STATUS_5) << 8) | kId) | CAN_EFF_FLAG;
+  status5.can_dlc = 8;
+  handler_->processCanFrame(status5);
+  const auto first = handler_->lastStatusTime();
+  ASSERT_TRUE(first.has_value());
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  handler_->processCanFrame(makeStatusFrame(kId, 1000));
+  ASSERT_TRUE(handler_->lastStatusTime().has_value());
+  EXPECT_GT(*handler_->lastStatusTime(), *first);
+
+  // Чужой VESC и неизвестный пакет время не трогают.
+  const auto before = *handler_->lastStatusTime();
+  std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  handler_->processCanFrame(makeStatusFrame(kId + 1, 1000));
+  can_frame unknown{};
+  unknown.can_id = ((static_cast<canid_t>(0x7F) << 8) | kId) | CAN_EFF_FLAG;
+  unknown.can_dlc = 8;
+  handler_->processCanFrame(unknown);
+  EXPECT_EQ(*handler_->lastStatusTime(), before);
+}
+
 TEST_F(VescHandlerTest, ExtremeErpmStaysFinite) {
   handler_->processCanFrame(makeStatusFrame(kId, std::numeric_limits<int32_t>::max()));
   std::this_thread::sleep_for(std::chrono::milliseconds(2));

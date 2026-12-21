@@ -144,8 +144,9 @@ cd src/vesc_nexus && python3 -m pytest -v
 | `gear_ratio` | нет | `1.0` | Передаточное число редуктора, `> 0`. Применяется к командам и обратной связи. |
 | `min_duty` | нет | `0.0` | Минимальный duty для срыва с места, `[0, 1)`. Только `duty`. |
 | `command_timeout` | нет | `0.5` | Секунды нулевой команды, после которых фреймы не отправляются. |
-| `status_timeout` | нет | `0.1` | Секунды без STATUS от любого VESC, после которых всем колёсам уходит ноль (VESC шлют ~50 Гц: 0.1 с — около пяти пропусков). |
+| `status_timeout` | нет | `0.1` | Секунды без статусов (любой из STATUS 1/2/4/5) от любого VESC, после которых всем колёсам уходит ноль (VESC шлют ~50 Гц: 0.1 с — около пяти пропусков). |
 | `status_recovery` | нет | `0.5` | Секунды ровных статусов у всех VESC, после которых команды снова исполняются. |
+| `can_rx_priority` | нет | `49` | Приоритет `SCHED_FIFO` потока приёма CAN (0–98; 0 — обычный поток). Ниже цикла `controller_manager` (50): под нагрузкой статусы не опаздывают. Без права на реальное время — предупреждение и обычный поток. |
 | `status_publish_rate` | нет | `0` | Параметр ros2_control: частота `control_msgs/HardwareStatus` в `~/hardware_status`, Гц; 0 — не публиковать. |
 
 ### Параметры `<joint>`
@@ -261,7 +262,8 @@ ros2 topic echo /vescsystem/hardware_status   # при status_publish_rate > 0: 
 | `CAN interface 'can0' not found` | Интерфейс не поднят: `sudo ip link set can0 up type can bitrate 500000`. |
 | `write('can0') failed: No buffer space available` | Нет терминаторов 120 Ом, VESC обесточены или не отвечают (ACK). |
 | `velocity` в `/joint_states` всегда 0 | VESC не шлют STATUS: включите CAN Status Message Mode и проверьте VESC ID в `candump`. |
-| `No status from VESC … zero to every wheel` | Нет STATUS от этого VESC дольше `status_timeout`: питание VESC, разъём CAN, VESC ID; колёса стоят, пока статусы не вернутся на `status_recovery`. |
+| `No status from VESC … zero to every wheel` | Нет статусов от этого VESC дольше `status_timeout`: питание VESC, разъём CAN, VESC ID; колёса стоят, пока статусы не вернутся на `status_recovery`. Разово на старте стека под нагрузкой — поток приёма опоздал: проверьте, что в журнале есть «receive thread SCHED_FIFO» (нужны права реального времени у контейнера). |
+| `receive thread stays SCHED_OTHER` | У процесса нет права на реальное время (`CAP_SYS_NICE`/`rtprio`): поток приёма CAN — обычный, под нагрузкой статусы могут опаздывать. |
 | `battery/voltage` (и `battery/battery_voltage`) всегда 0 | Не включён STATUS_5 (режим `CAN_STATUS_1_2_3_4_5`). |
 | Робот едет быстрее/медленнее команды | Неверный `gear_ratio` или `max_rps`; см. «Калибровка». |
 | Дрожание на малых оборотах в режиме `rpm` | Настройте PID скорости в VESC Tool или вернитесь к `duty` с `min_duty`. |

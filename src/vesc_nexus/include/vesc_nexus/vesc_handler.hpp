@@ -59,7 +59,9 @@ public:
   double getVelocityRadPerSec() const;
   /// Накопленный угол колеса, рад: интеграл скорости по реальным интервалам между STATUS-пакетами.
   double getAccumulatedPosition() const;
-  /// Когда пришёл последний STATUS (STATUS_1), по steady-часам потока приёма; пусто — ещё ни одного (#6619).
+  /// Когда пришёл последний статусный пакет этого VESC — любой из STATUS 1/2/4/5, по steady-часам потока приёма;
+  /// пусто — ещё ни одного (#6619). Жив VESC по любому своему статусу: потеря отдельных кадров STATUS_1 на шине
+  /// (MCP2515 переполняется на ~0,03 % кадров) не выглядит молчанием (krikz/rob_box_project#6714).
   std::optional<std::chrono::steady_clock::time_point> lastStatusTime() const;
 
 private:
@@ -85,7 +87,9 @@ private:
   double velocity_rad_s_{0.0};
   double position_rad_{0.0};
   bool have_status_{false};
-  std::chrono::steady_clock::time_point last_status_time_;
+  std::chrono::steady_clock::time_point last_status_time_;  // STATUS_1: интеграл позиции
+  bool have_any_status_{false};
+  std::chrono::steady_clock::time_point last_any_status_time_;  // любой STATUS: сторож статусов
 };
 
 }  // namespace vesc_nexus

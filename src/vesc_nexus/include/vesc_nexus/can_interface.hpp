@@ -34,11 +34,19 @@ public:
   /// Колбэк вызывается из потока приёма. Устанавливать до open().
   virtual void setReceiveCallback(FrameCallback callback);
 
+  /// Приоритет SCHED_FIFO потока приёма (1–98), 0 — обычный поток (SCHED_OTHER). Применяется в open(), задавать до
+  /// него. Без права на реальное время поток остаётся обычным, open() не падает (krikz/rob_box_project#6714).
+  void setReceivePriority(int priority) { receive_priority_ = priority; }
+
+  /// Поток приёма получил SCHED_FIFO (после open()).
+  bool receiveRealtime() const { return receive_realtime_; }
+
   virtual bool isOpen() const { return running_; }
   const std::string& name() const { return interface_name_; }
 
 private:
   void receiveLoop();
+  void applyReceivePriority();
 
   std::string interface_name_;
   int socket_{-1};
@@ -46,6 +54,8 @@ private:
   FrameCallback callback_;
   std::thread receive_thread_;
   std::mutex send_mutex_;
+  int receive_priority_{0};
+  bool receive_realtime_{false};
 };
 
 }  // namespace vesc_nexus
