@@ -108,6 +108,8 @@ void VescHandler::processCanFrame(const can_frame& frame) {
       return;
   }
   state_.alive = true;
+  last_any_status_time_ = std::chrono::steady_clock::now();
+  have_any_status_ = true;
 }
 
 void VescHandler::updateMotion() {
@@ -144,8 +146,8 @@ double VescHandler::getAccumulatedPosition() const {
 
 std::optional<std::chrono::steady_clock::time_point> VescHandler::lastStatusTime() const {
   std::lock_guard<std::mutex> lock(state_mutex_);
-  if (!have_status_) return std::nullopt;
-  return last_status_time_;
+  if (!have_any_status_) return std::nullopt;
+  return last_any_status_time_;
 }
 
 }  // namespace vesc_nexus

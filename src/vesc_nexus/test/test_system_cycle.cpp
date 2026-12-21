@@ -561,6 +561,25 @@ TEST_F(VescSystemCycle, VescThatNeverReportedStopsTheWheelsAfterTheTimeoutFromAc
   for (const auto& [id, frame] : sent) EXPECT_EQ(int32Of(frame), 0) << "VESC " << int(id);
 }
 
+// Жив VESC по любому своему статусу (STATUS 1/2/4/5), а не только по STATUS_1: потерянные на шине кадры STATUS_1
+// (MCP2515 робота переполняется на ~0,03 % кадров) не должны выглядеть молчанием (krikz/rob_box_project#6714).
+TEST_F(VescSystemCycle, VescReportingOnlyOtherStatusPacketsIsAlive) {
+  last_status_[81] = status5Frame(81, 252);  // left_rear шлёт только STATUS_5
+  activate();
+  setAll(2.0);
+  runFor(kStatusTimeout + 0.15);
+  EXPECT_FALSE(vesc_->statusFailStop());
+  for (const auto& device : vesc_->statusMessage().hardware_device_states) {
+    EXPECT_EQ(device.hardware_status[0].health_status, GenericHardwareState::HEALTH_OK) << device.device_id;
+  }
+
+  // Замолчал совсем — стоп, как и раньше.
+  alive_.erase(81);
+  std::this_thread::sleep_for(std::chrono::duration<double>(kStatusTimeout + 0.05));
+  cycle();
+  EXPECT_TRUE(vesc_->statusFailStop());
+}
+
 TEST_F(VescSystemCycle, HardwareStatusListsEveryVescAndIsUnknownUntilActive) {
   auto msg = vesc_->statusMessage();
   EXPECT_EQ(msg.hardware_id, kComponent);
@@ -598,6 +617,26 @@ TEST(VescSystemParameters, StatusTimeoutAndRecoveryMustBePositive) {
     params.logger = rclcpp::get_logger(kComponent);
     TestableVesc vesc(std::make_shared<FakeBus>());
     EXPECT_EQ(vesc.init(params), hardware_interface::CallbackReturn::ERROR) << bad;
+  }
+}
+
+// Приоритет потока приёма CAN (krikz/rob_box_project#6714): целое 0–98, 0 — обычный поток; по умолчанию 49.
+TEST(VescSystemParameters, CanReceivePriorityIsAnIntegerUpTo98) {
+  auto initWith = [](const std::string& extra) {
+    const auto infos = hardware_interface::parse_control_resources_from_urdf(robotUrdf(extra));
+    hardware_interface::HardwareComponentParams params;
+    params.hardware_info = infos.at(0);
+    params.clock = std::make_shared<rclcpp::Clock>(RCL_STEADY_TIME);
+    params.logger = rclcpp::get_logger(kComponent);
+    TestableVesc vesc(std::make_shared<FakeBus>());
+    return vesc.init(params);
+  };
+  for (const std::string bad : {"<param name=\"can_rx_priority\">99</param>", "<param name=\"can_rx_priority\">-1</param>",
+                                "<param name=\"can_rx_priority\">1.5</param>", "<param name=\"can_rx_priority\">high</param>"}) {
+    EXPECT_EQ(initWith(bad), hardware_interface::CallbackReturn::ERROR) << bad;
+  }
+  for (const std::string good : {"", "<param name=\"can_rx_priority\">0</param>", "<param name=\"can_rx_priority\">49</param>"}) {
+    EXPECT_EQ(initWith(good), hardware_interface::CallbackReturn::SUCCESS) << good;
   }
 }
 

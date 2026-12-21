@@ -2,6 +2,8 @@
 
 #include <linux/can/raw.h>
 #include <net/if.h>
+#include <pthread.h>
+#include <sched.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -71,8 +73,29 @@ bool CanInterface::open() {
 
   running_ = true;
   receive_thread_ = std::thread(&CanInterface::receiveLoop, this);
+  applyReceivePriority();
   RCLCPP_INFO(logger(), "CAN interface '%s' opened", interface_name_.c_str());
   return true;
+}
+
+// Статусы VESC сторож судит по времени разбора кадра: обычный поток под нагрузкой опаздывает, и сторож видит
+// «тишину» при живой шине (робот 21.12.2026, старт стека: 120 мс, krikz/rob_box_project#6714). SCHED_FIFO ниже
+// цикла controller_manager (50) этот поток из очереди не выпускает. Нет права — поток остаётся обычным.
+void CanInterface::applyReceivePriority() {
+  receive_realtime_ = false;
+  if (receive_priority_ <= 0) return;
+  sched_param param{};
+  param.sched_priority = receive_priority_;
+  const int error = ::pthread_setschedparam(receive_thread_.native_handle(), SCHED_FIFO, &param);
+  if (error == 0) {
+    receive_realtime_ = true;
+    RCLCPP_INFO(logger(), "CAN '%s': receive thread SCHED_FIFO %d", interface_name_.c_str(), receive_priority_);
+  } else {
+    RCLCPP_WARN(logger(),
+                "CAN '%s': receive thread stays SCHED_OTHER (SCHED_FIFO %d: %s) — under CPU load VESC statuses "
+                "may be processed late",
+                interface_name_.c_str(), receive_priority_, std::strerror(error));
+  }
 }
 
 void CanInterface::close() {

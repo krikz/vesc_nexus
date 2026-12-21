@@ -120,6 +120,15 @@ CallbackReturn VescSystemHardwareInterface::on_init(
     // Сторож статусов (#6619): VESC шлют STATUS ~50 Гц, 0.1 с — около пяти пропусков подряд.
     status_timeout_ = positiveDouble(hw, "status_timeout", scope, 0.1);
     status_recovery_ = positiveDouble(hw, "status_recovery", scope, 0.5);
+    // Поток приёма CAN (krikz/rob_box_project#6714): SCHED_FIFO ниже цикла controller_manager (50); 0 — обычный поток.
+    int can_rx_priority = kDefaultCanRxPriority;
+    if (const auto it = hw.find("can_rx_priority"); it != hw.end()) {
+      const double value = toDouble(it->second, "can_rx_priority", scope);
+      if (!std::isfinite(value) || value != std::floor(value) || value < 0.0 || value > 98.0) {
+        fail(scope, "can_rx_priority", "must be an integer in [0, 98], 0 keeps the default scheduler");
+      }
+      can_rx_priority = static_cast<int>(value);
+    }
 
     double min_duty = 0.0;
     if (const auto it = hw.find("min_duty"); it != hw.end()) {
@@ -133,6 +142,7 @@ CallbackReturn VescSystemHardwareInterface::on_init(
                 status_timeout_, status_recovery_);
 
     can_ = makeCanInterface(can_name);
+    can_->setReceivePriority(can_rx_priority);
     can_->setReceiveCallback([this](const can_frame& frame) {
       const uint8_t sender = vescIdFromCanId(frame.can_id);
       for (auto& handler : handlers_) {
