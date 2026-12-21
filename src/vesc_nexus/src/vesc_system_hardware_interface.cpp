@@ -35,6 +35,9 @@ constexpr double kMaxVoltageScale = 1.5;
 /// Режим speed: регулятор у потолка дольше этого — строка в журнал, не чаще раза в kSaturationReportEvery.
 constexpr double kSaturationReportAfter = 1.0;   // с
 constexpr double kSaturationReportEvery = 30.0;  // с
+/// Сводка колёс в журнал (#4283): окно по умолчанию и с какой скорости колесо считается «на ходу».
+constexpr double kDefaultTelemetryPeriod = 15.0;  // с
+constexpr double kTelemetryMovingSpeed = 0.05;    // рад/с колеса (≈ 6 мм/с)
 
 const char* modeName(ControlMode mode) {
   switch (mode) {
@@ -176,6 +179,8 @@ CallbackReturn VescSystemHardwareInterface::on_init(
     regulator.integral_limit = boundedDouble(hw, "speed_integral_limit", scope, regulator.integral_limit, 1.0);
     regulator.response_time = boundedDouble(hw, "speed_response_time", scope, regulator.response_time, 5.0);
     max_rps_voltage_ = hw.count("max_rps_voltage") != 0 ? positiveDouble(hw, "max_rps_voltage", scope, 1.0) : 0.0;
+    // Сводка колёс в журнал (#4283): окно, с; 0 — выключена.
+    const double telemetry_period = boundedDouble(hw, "telemetry_log_period", scope, kDefaultTelemetryPeriod, 3600.0);
 
     RCLCPP_INFO(logger(), "can_interface=%s control_mode=%s gear_ratio=%.3f min_duty=%.3f command_timeout=%.2fs",
                 can_name.c_str(), modeName(mode), gear_ratio, min_duty, command_timeout_);
@@ -207,6 +212,7 @@ CallbackReturn VescSystemHardwareInterface::on_init(
     hw_positions_.assign(n, 0.0);
     hw_velocities_.assign(n, 0.0);
     hw_efforts_.assign(n, 0.0);
+    hw_duties_.assign(n, 0.0);
     cmd_velocities_.assign(n, 0.0);
     last_nonzero_cmd_time_.assign(n, std::nullopt);
     regulators_.assign(mode == ControlMode::SPEED ? n : 0, WheelSpeedRegulator(regulator));
@@ -256,6 +262,24 @@ CallbackReturn VescSystemHardwareInterface::on_init(
                   handler->getPolePairs(), handler->getMaxRps());
       handlers_.push_back(std::move(handler));
     }
+
+    // Имена колёс в сводке: имя joint без «_wheel_joint» / «_joint» (left_front_wheel_joint → left_front).
+    std::vector<std::string> labels;
+    for (const auto& joint : info.joints) {
+      std::string label = joint.name;
+      for (const std::string suffix : {"_wheel_joint", "_joint"}) {
+        if (label.size() > suffix.size() && label.compare(label.size() - suffix.size(), suffix.size(), suffix) == 0) {
+          label.erase(label.size() - suffix.size());
+          break;
+        }
+      }
+      labels.push_back(label);
+    }
+    telemetry_ = std::make_unique<WheelTelemetry>(labels, telemetry_period);
+    if (telemetry_->enabled()) {
+      RCLCPP_INFO(logger(), "wheel_telemetry line every %.0f s of motion (0 = off: telemetry_log_period)",
+                  telemetry_period);
+    }
   } catch (const std::exception& e) {
     RCLCPP_FATAL(logger(), "Invalid ros2_control configuration: %s", e.what());
     return CallbackReturn::ERROR;
@@ -283,6 +307,7 @@ CallbackReturn VescSystemHardwareInterface::on_activate(const rclcpp_lifecycle::
   std::fill(last_nonzero_cmd_time_.begin(), last_nonzero_cmd_time_.end(), std::nullopt);
   for (auto& regulator : regulators_) regulator.reset();
   std::fill(saturated_for_s_.begin(), saturated_for_s_.end(), 0.0);
+  if (telemetry_) telemetry_->reset();
   motors_relaxed_ = false;
   // Возраст статусов считается не раньше активации: VESC, который ещё не успел прислать STATUS, получает
   // status_timeout на первый пакет, а не стоп с первого же цикла.
@@ -379,6 +404,7 @@ return_type VescSystemHardwareInterface::read(const rclcpp::Time&, const rclcpp:
 
     const auto state = handler->getLastState();
     hw_efforts_[i] = finite_or(state.current_motor);
+    hw_duties_[i] = finite_or(state.duty_cycle);
     if (std::isfinite(state.voltage_input) && state.voltage_input > 0.0) {
       min_voltage = std::min(min_voltage, state.voltage_input);
     }
@@ -440,6 +466,8 @@ return_type VescSystemHardwareInterface::write(const rclcpp::Time& time, const r
     }
   }
 
+  recordTelemetry(dt);
+
   if (all_idle != motors_relaxed_) {
     motors_relaxed_ = all_idle;
     if (motors_relaxed_) {
@@ -449,6 +477,24 @@ return_type VescSystemHardwareInterface::write(const rclcpp::Time& time, const r
     }
   }
   return return_type::OK;
+}
+
+void VescSystemHardwareInterface::recordTelemetry(double dt) {
+  if (!telemetry_ || !telemetry_->enabled()) return;
+  for (std::size_t i = 0; i < handlers_.size(); ++i) {
+    const double cmd = cmd_velocities_[i];
+    const double speed = hw_velocities_[i];
+    const bool moving = std::abs(cmd) > kZeroVelocityThreshold || std::abs(speed) > kTelemetryMovingSpeed;
+    double correction = std::numeric_limits<double>::quiet_NaN();
+    bool saturated = false;
+    if (i < regulators_.size()) {
+      correction = regulators_[i].integral() * (cmd < 0.0 ? -1.0 : 1.0);  // «+» — регулятор добавляет ход
+      saturated = regulators_[i].saturated();
+    }
+    telemetry_->add(i, dt, speed, hw_efforts_[i], hw_duties_[i], correction, saturated, moving);
+  }
+  telemetry_->addBattery(hw_battery_voltage_);
+  if (const auto line = telemetry_->tick(dt)) RCLCPP_INFO(logger(), "%s", line->c_str());
 }
 
 double VescSystemHardwareInterface::speedAtFullDuty(std::size_t i) const {
