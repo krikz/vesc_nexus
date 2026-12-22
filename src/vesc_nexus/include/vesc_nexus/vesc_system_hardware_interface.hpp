@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -103,6 +104,9 @@ private:
   // «wheel_telemetry …» → Loki. Стоящий робот журнал не пишет.
   std::unique_ptr<WheelTelemetry> telemetry_;
   void recordTelemetry(double dt);
+  // Ложные провалы eRPM (krikz/rob_box_project#6750): скорость в провале — прежняя (VescHandler), регулятору — «замера
+  // нет». Здесь — сколько провалов каждого колеса уже попало в сводку; пусто — фильтр выключен.
+  std::vector<std::uint64_t> reported_dips_;
 
   // Полные имена интерфейсов по joint ("<joint>/position" и т. д.): готовятся в on_init, в цикле строки не собираются.
   std::vector<std::string> position_interfaces_;

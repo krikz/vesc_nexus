@@ -20,6 +20,7 @@ find_package(Threads REQUIRED)
 add_library(vesc_hardware_interface SHARED
   src/can_interface.cpp
   src/message_translator.cpp
+  src/speed_dip_filter.cpp
   src/vesc_handler.cpp
   src/vesc_system_hardware_interface.cpp
   src/wheel_speed_regulator.cpp
@@ -69,6 +70,11 @@ if(BUILD_TESTING)
   # запаздыванием, сухое трение, шум eRPM — без ROS и железа.
   ament_add_gtest(test_wheel_speed_regulator test/test_wheel_speed_regulator.cpp)
   target_link_libraries(test_wheel_speed_regulator vesc_hardware_interface)
+
+  # Ложные провалы eRPM (krikz/rob_box_project#6750): фильтр на записи колеса Rob Box и на придуманных случаях —
+  # тормозят, заклинило, пропали статусы.
+  ament_add_gtest(test_speed_dip_filter test/test_speed_dip_filter.cpp)
+  target_link_libraries(test_speed_dip_filter vesc_hardware_interface)
 
   # Сводка колёс в журнал (krikz/rob_box_project#4283): окно, «только на ходу», формат logfmt.
   ament_add_gtest(test_wheel_telemetry test/test_wheel_telemetry.cpp)

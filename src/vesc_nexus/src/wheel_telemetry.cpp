@@ -49,6 +49,11 @@ void WheelTelemetry::add(std::size_t i, double dt, double speed, double current,
   moving_this_cycle_ = true;
 }
 
+void WheelTelemetry::addDips(std::size_t i, std::uint64_t count) {
+  if (!enabled() || i >= wheels_.size()) return;
+  wheels_[i].dips = wheels_[i].dips.value_or(0) + count;
+}
+
 void WheelTelemetry::addBattery(double volts) {
   if (!enabled() || !std::isfinite(volts) || volts <= 0.0) return;
   battery_min_ = battery_min_ > 0.0 ? std::min(battery_min_, volts) : volts;
@@ -86,6 +91,7 @@ std::optional<std::string> WheelTelemetry::tick(double dt) {
                       wheel.saturated_cycles / wheel.correction_cycles);
         out += buffer;
       }
+      if (wheel.dips) out += " " + labels_[i] + "_dips=" + std::to_string(*wheel.dips);
     }
     line = std::move(out);
   }

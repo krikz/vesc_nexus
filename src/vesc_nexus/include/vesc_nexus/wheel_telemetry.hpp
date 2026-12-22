@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -12,11 +13,14 @@ namespace vesc_nexus {
 ///
 /// Строка — logfmt, её разбирает LogQL (`| logfmt`) в Loki/Grafana:
 ///   wheel_telemetry window_s=15.0 moving_s=12.3 vbat=40.9 left_front_w=1.750 left_front_wmax=1.802
-///   left_front_i=0.13 left_front_ipk=0.40 left_front_duty=0.093 left_front_corr=+0.0002 left_front_sat=0.00 …
+///   left_front_i=0.13 left_front_ipk=0.40 left_front_duty=0.093 left_front_corr=+0.0002 left_front_sat=0.00
+///   left_front_dips=0 …
 /// Всё — по циклам, когда колесо на ходу: w — средняя |скорость| колеса, рад/с; wmax — наибольшая; i — средний ток
 /// мотора, А, со знаком по направлению вращения (тянет — плюс, тормозит — минус); ipk — наибольший |ток|; duty —
 /// средний |duty| из STATUS; corr — средняя поправка регулятора режима speed по направлению, доля duty (нет
-/// регулятора — полей corr/sat нет); sat — доля циклов, когда поправка у потолка. vbat — наименьшее напряжение, В.
+/// регулятора — полей corr/sat нет); sat — доля циклов, когда поправка у потолка; dips — сколько за окно было ложных
+/// провалов eRPM (SpeedDipFilter; фильтр выключен — поля нет): десятки — смотреть датчики Холла и их разъём.
+/// vbat — наименьшее напряжение, В.
 class WheelTelemetry {
 public:
   /// @param labels      имена колёс в ключах строки (без пробелов и «=»)
@@ -30,6 +34,8 @@ public:
   /// correction — поправка регулятора по направлению; NaN — регулятора нет.
   void add(std::size_t i, double dt, double speed, double current, double duty, double correction, bool saturated,
            bool moving);
+  /// Ложные провалы eRPM колеса i с прошлого вызова. Не вызывали за окно — поля dips в строке нет.
+  void addDips(std::size_t i, std::uint64_t count);
   /// Напряжение батареи (наименьшее за окно).
   void addBattery(double volts);
   /// Конец цикла длиной dt. Строка — если окно истекло и ход в нём был не меньше min_moving; окно начинается заново.
@@ -48,6 +54,7 @@ private:
     double correction_sum{0.0};
     double correction_cycles{0.0};
     double saturated_cycles{0.0};
+    std::optional<std::uint64_t> dips;
   };
 
   static double step(double dt);
