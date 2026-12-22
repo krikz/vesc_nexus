@@ -214,7 +214,7 @@ def clock(monkeypatch):
 
 @pytest.mark.parametrize("frame,reason", [
     (status_frame(0), None),
-    ((can_tool.make_can_id(vesc_can.CAN_PACKET_SET_RPM, 49), bytes(4)), "не шлёт STATUS"),  # нули драйвера — не команда
+    ((can_tool.make_can_id(vesc_can.CAN_PACKET_SET_RPM, 49), bytes(4)), "ведёт другая программа"),  # и нулевая
     (None, "не шлёт STATUS"),
     (status_frame(-900), "крутится"),
     ((can_tool.make_can_id(vesc_can.CAN_PACKET_SET_RPM, 49), struct.pack(">i", 1500)), "ведёт другая программа"),
@@ -231,6 +231,15 @@ def test_duty_probe_ends_with_zeros(clock):
     assert result["dips"] == 0 and result["erpm_median"] == 200 and len(statuses) > 200
     assert {can_id for can_id, _ in sock.sent} == {49}  # только CAN_PACKET_SET_DUTY этому VESC
     assert {data for _, data in sock.sent[:-tool.STOP_FRAMES]} == {struct.pack(">i", 3000)}
+    assert [data for _, data in sock.sent[-tool.STOP_FRAMES:]] == [bytes(4)] * tool.STOP_FRAMES
+
+
+def test_duty_probe_yields_to_another_program(clock):
+    sock = FakeSocket(clock)
+    own = tool.duty_frame(49, 0.03)  # свои кадры сокет слышит тоже: SocketCAN отдаёт их всем на плате
+    frames = iter([own, status_frame(200), None] * 10 + [(own[0], bytes(4))])
+    with pytest.raises(ValueError, match="другая программа"):
+        tool.probe_duty(sock, FakeSocket(clock, lambda: next(frames)), 49, 0.03, 5.0, 0.7)
     assert [data for _, data in sock.sent[-tool.STOP_FRAMES:]] == [bytes(4)] * tool.STOP_FRAMES
 
 

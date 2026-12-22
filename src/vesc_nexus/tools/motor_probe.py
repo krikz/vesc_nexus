@@ -16,9 +16,9 @@
 Настройки VESC не меняет ни одна проба: прошивка возвращает прежний конфиг сама, во флеш ничего не пишется.
 
 Всё, что подаёт ток в мотор, требует ``--wheels-up``: колёса в воздухе, рядом никого. Перед пробой инструмент 0,6 с
-слушает шину и не начинает, если VESC молчит, колесо крутится или им уже управляет другая программа. ``duty`` кончается
-нулём и при Ctrl+C, и при обрыве ssh; ``hall`` и ``hall-table`` прошивка доводит до конца сама (~20 с) — остановить их
-можно только питанием.
+слушает шину и не начинает, если VESC молчит, колесо крутится или кто-то шлёт ему команды, хотя бы нули. ``duty``
+прекращается на первой чужой команде и кончается нулём, в том числе при Ctrl+C и обрыве ssh; ``hall`` и ``hall-table``
+прошивка доводит до конца сама (~20 с) — остановить их можно только питанием.
 
 Без python-can: сырой сокет SocketCAN, годится python3 самой платы. Рядом нужны ``read_app_timeout.py``,
 ``read_mcconf.py``, ``set_mcconf.py`` и ``vesc_can.py``::
@@ -222,7 +222,7 @@ def refusal(watch, vesc_id: int) -> Optional[str]:
     last_status = None
     for can_id, data in receive(watch, time.monotonic() + GUARD_LISTEN_S):
         packet, _ = vesc_can.split_can_id(can_id)
-        if packet in MOTOR_COMMAND_PACKETS and any(data[:4]):
+        if packet in MOTOR_COMMAND_PACKETS:
             return f"VESC {vesc_id} уже ведёт другая программа: пакет {packet}, данные {data.hex()}"
         last_status = vesc_can.parse_status(can_id, data, pole_pairs=1) or last_status
     if last_status is None:
@@ -295,14 +295,17 @@ def probe_hall(sock, vesc_id: int, sender_id: int, current: float) -> Tuple[dict
 def probe_duty(sock, watch, vesc_id: int, duty: float, seconds: float,
                settle_s: float) -> Tuple[dict, List[vesc_can.VescStatus]]:
     statuses: List[vesc_can.VescStatus] = []
+    command = duty_frame(vesc_id, duty)
     try:
         started = time.monotonic()
         while time.monotonic() - started < seconds:
-            set_mcconf.send_frames(sock, [duty_frame(vesc_id, duty)])
+            set_mcconf.send_frames(sock, [command])
             for can_id, data in receive(watch, time.monotonic() + SEND_PERIOD_S):
                 status = vesc_can.parse_status(can_id, data, pole_pairs=1, timestamp=time.monotonic())
                 if status is not None:
                     statuses.append(status)
+                elif (can_id, data) != command:
+                    raise ValueError(f"колесом стала управлять другая программа: {can_id:#x}, данные {data.hex()}")
     finally:
         for _ in range(STOP_FRAMES):
             set_mcconf.send_frames(sock, [duty_frame(vesc_id, 0.0)])
