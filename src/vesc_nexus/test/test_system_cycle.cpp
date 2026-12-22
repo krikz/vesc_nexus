@@ -698,12 +698,25 @@ protected:
 
   /// Цикл, в котором каждое колесо «крутится» с заданной скоростью (рад/с): STATUS с соответствующим eRPM.
   void cycleWithWheelsAt(double wheel_rad_s) {
-    const auto erpm = static_cast<int32_t>(std::lround(wheel_rad_s / (2.0 * M_PI) * kGearRatio * (kPoles / 2) * 60.0));
     for (const auto& [joint, can_id] : kJoints) {
       (void)joint;
-      last_status_[can_id] = statusFrame(can_id, erpm, 0);
+      last_status_[can_id] = statusFrame(can_id, erpmAt(wheel_rad_s), 0);
     }
     cycle();
+  }
+
+  /// То же, но у одного VESC оценка eRPM провалилась до доли share от настоящей (#6750).
+  void cycleWithDip(double wheel_rad_s, uint8_t dipped, double share) {
+    for (const auto& [joint, can_id] : kJoints) {
+      (void)joint;
+      last_status_[can_id] = statusFrame(can_id, erpmAt(can_id == dipped ? share * wheel_rad_s : wheel_rad_s), 0);
+    }
+    cycle();
+  }
+
+private:
+  static int32_t erpmAt(double wheel_rad_s) {
+    return static_cast<int32_t>(std::lround(wheel_rad_s / (2.0 * M_PI) * kGearRatio * (kPoles / 2) * 60.0));
   }
 };
 
@@ -775,6 +788,67 @@ TEST_F(VescSystemCycleSpeed, LowBatteryRaisesTheFeedforward) {
   }
 }
 
+// Ложный провал eRPM (#6750): вал крутится, а оценка в STATUS рухнула на ~0,1 с. Хода регулятор не добавляет, в
+// состояние joint идёт прежняя скорость.
+TEST_F(VescSystemCycleSpeed, FalseDipMovesNeitherTheDutyNorTheJointSpeed) {
+  activate();
+  const double command = 0.05 / 0.1143;
+  setAll(command);
+  for (int i = 0; i < 50; ++i) cycleWithWheelsAt(command);
+  const double duty = dutyOf(byVesc(bus_->take()).at(124));
+  const double speed = state("right_rear_wheel_joint/velocity");
+  EXPECT_NEAR(speed, command, 0.005);
+
+  for (int i = 0; i < 6; ++i) {
+    cycleWithDip(command, 124, 0.3);
+    EXPECT_NEAR(dutyOf(byVesc(bus_->take()).at(124)), duty, 1e-4) << "цикл " << i;
+    EXPECT_NEAR(state("right_rear_wheel_joint/velocity"), speed, 1e-9) << "цикл " << i;
+  }
+  cycleWithWheelsAt(command);
+  EXPECT_NEAR(dutyOf(byVesc(bus_->take()).at(124)), duty, 1e-4);
+}
+
+// В провале регулятору говорят «замера нет», а не «скорость прежняя»: набранная поправка замирает. Колёса здесь идут
+// быстрее команды, и у исправного поправка тем временем продолжает убывать.
+TEST_F(VescSystemCycleSpeed, RegulatorHoldsItsCorrectionDuringTheFalseDip) {
+  activate();
+  const double command = 0.05 / 0.1143;
+  setAll(command);
+  for (int i = 0; i < 20; ++i) cycleWithWheelsAt(1.2 * command);
+  bus_->take();
+
+  cycleWithDip(1.2 * command, 124, 0.3);
+  const auto first = byVesc(bus_->take());
+  for (int i = 0; i < 5; ++i) {
+    cycleWithDip(1.2 * command, 124, 0.3);
+    EXPECT_EQ(int32Of(byVesc(bus_->take()).at(124)), int32Of(first.at(124))) << "цикл " << i;
+  }
+  cycleWithWheelsAt(1.2 * command);
+  EXPECT_LT(int32Of(byVesc(bus_->take()).at(49)), int32Of(first.at(49)) - 50);
+}
+
+// speed_dip_hold=0 — прежнее поведение: каждому замеру верят, и провал в шесть циклов добавляет треть хода.
+class VescSystemCycleSpeedNoDipHold : public VescSystemCycleSpeed {
+protected:
+  std::string urdf() const override {
+    return robotUrdf("<param name=\"max_rps_voltage\">41.0</param><param name=\"speed_dip_hold\">0</param>", "speed");
+  }
+};
+
+TEST_F(VescSystemCycleSpeedNoDipHold, EveryStatusIsTrusted) {
+  activate();
+  const double command = 0.05 / 0.1143;
+  setAll(command);
+  for (int i = 0; i < 50; ++i) cycleWithWheelsAt(command);
+  const double duty = dutyOf(byVesc(bus_->take()).at(124));
+
+  for (int i = 0; i < 6; ++i) cycleWithDip(command, 124, 0.3);
+  const auto sent = byVesc(bus_->take());
+  EXPECT_GT(dutyOf(sent.at(124)), 1.25 * duty);
+  EXPECT_NEAR(dutyOf(sent.at(49)), duty, 1e-4);
+  EXPECT_NEAR(state("right_rear_wheel_joint/velocity"), 0.3 * command, 0.005);
+}
+
 // Сторож статусов (#6619) в режиме speed тот же: молчит VESC — ноль всем.
 TEST_F(VescSystemCycleSpeed, SilentVescStillStopsEveryWheel) {
   activate();
@@ -804,7 +878,8 @@ TEST(VescSystemParameters, SpeedRegulatorParametersAreChecked) {
        {"<param name=\"speed_kp\">-0.1</param>", "<param name=\"speed_ki\">fast</param>",
         "<param name=\"speed_integral_limit\">1.5</param>", "<param name=\"speed_response_time\">-1</param>",
         "<param name=\"max_rps_voltage\">0</param>", "<param name=\"telemetry_log_period\">-5</param>",
-        "<param name=\"telemetry_log_period\">often</param>"}) {
+        "<param name=\"telemetry_log_period\">often</param>", "<param name=\"speed_dip_hold\">-1</param>",
+        "<param name=\"speed_dip_hold\">5</param>"}) {
     EXPECT_EQ(initWith(bad, "speed"), hardware_interface::CallbackReturn::ERROR) << bad;
   }
   EXPECT_EQ(initWith("", "turbo"), hardware_interface::CallbackReturn::ERROR);
@@ -812,7 +887,8 @@ TEST(VescSystemParameters, SpeedRegulatorParametersAreChecked) {
        {"", "<param name=\"speed_kp\">0.2</param><param name=\"speed_ki\">5</param>",
         "<param name=\"speed_integral_limit\">0</param><param name=\"speed_response_time\">0</param>",
         "<param name=\"max_rps_voltage\">41.0</param>", "<param name=\"telemetry_log_period\">0</param>",
-        "<param name=\"telemetry_log_period\">60</param>"}) {
+        "<param name=\"telemetry_log_period\">60</param>", "<param name=\"speed_dip_hold\">0</param>",
+        "<param name=\"speed_dip_hold\">0.25</param>"}) {
     EXPECT_EQ(initWith(good, "speed"), hardware_interface::CallbackReturn::SUCCESS) << good;
     EXPECT_EQ(initWith(good, "duty"), hardware_interface::CallbackReturn::SUCCESS) << good;
   }
@@ -877,6 +953,24 @@ TEST_F(VescSystemCycleTelemetry, MovingWheelsGiveOneLogfmtLinePerWindow) {
                           " left_front_corr=", " left_rear_sat=0.00", " left_front_duty="}) {
     EXPECT_NE(lines.back().find(key), std::string::npos) << key << " в «" << lines.back() << "»";
   }
+}
+
+// Ложные провалы eRPM (#6750) — в сводке счётчиком: растёт — смотреть датчики Холла этого колеса и их разъём.
+TEST_F(VescSystemCycleTelemetry, FalseDipsAreCountedPerWheel) {
+  activate();
+  const double command = 0.05 / 0.1143;
+  setAll(command);
+  for (int i = 0; i < 60; ++i) {
+    if (i == 20 || i == 40) {
+      cycleWithDip(command, 49, 0.3);
+    } else {
+      cycleWithWheelsAt(command);
+    }
+  }
+  const auto lines = telemetryLines();
+  ASSERT_EQ(lines.size(), 1u);
+  EXPECT_NE(lines[0].find(" left_front_dips=2"), std::string::npos) << lines[0];
+  EXPECT_NE(lines[0].find(" right_rear_dips=0"), std::string::npos) << lines[0];
 }
 
 TEST_F(VescSystemCycleTelemetry, StandingWheelsWriteNothing) {

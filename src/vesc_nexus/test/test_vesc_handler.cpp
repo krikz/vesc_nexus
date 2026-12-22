@@ -282,6 +282,115 @@ TEST_F(VescHandlerTest, WheelSpeedAtFullDutyFollowsTheCalibration) {
   EXPECT_NEAR(handler_->wheelSpeedAtFullDuty(), 16.1772 * kTwoPi / 2.87742, 1e-12);
 }
 
+// ─── Ложные провалы eRPM: вал крутится, а оценка в STATUS рухнула (krikz/rob_box_project#6750) ──────────────────
+
+constexpr int32_t kCruiseErpm = 185;  // ≈ 0,05 м/с у Rob Box
+constexpr int32_t kDipErpm = 60;
+constexpr double kDriveDuty = 0.024;
+
+/// Скорость колеса (редуктор 1:1) при таком eRPM.
+double wheelSpeedAt(double erpm) { return erpm / (kPoles / 2) * kTwoPi / 60.0; }
+
+class VescHandlerDipTest : public VescHandlerTest {
+protected:
+  void SetUp() override {
+    VescHandlerTest::SetUp();
+    handler_->setControlMode(ControlMode::SPEED);
+  }
+  void statuses(int32_t erpm, int count) {
+    for (int i = 0; i < count; ++i) handler_->processCanFrame(makeStatusFrame(kId, erpm));
+  }
+};
+
+TEST_F(VescHandlerDipTest, FalseDipKeepsTheSpeedAndThePosition) {
+  ASSERT_TRUE(handler_->sendDuty(kDriveDuty));
+  statuses(kCruiseErpm, 5);
+  EXPECT_FALSE(handler_->speedHeld());
+
+  const double before = handler_->getAccumulatedPosition();
+  const auto start = std::chrono::steady_clock::now();
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  statuses(kDipErpm, 1);
+  const std::chrono::duration<double> passed = std::chrono::steady_clock::now() - start;
+
+  EXPECT_TRUE(handler_->speedHeld());
+  EXPECT_EQ(handler_->speedDips(), 1u);
+  EXPECT_NEAR(handler_->getVelocityRadPerSec(), wheelSpeedAt(kCruiseErpm), 1e-9);
+  const auto state = handler_->getLastState();
+  EXPECT_DOUBLE_EQ(state.erpm, kDipErpm) << "сырой замер остаётся в снимке";
+  EXPECT_DOUBLE_EQ(state.speed_rpm, static_cast<double>(kCruiseErpm) / (kPoles / 2));
+  // Угол набран прежней скоростью: не меньше чем за 20 мс, не больше чем за всё время шага.
+  const double turned = handler_->getAccumulatedPosition() - before;
+  EXPECT_GE(turned, wheelSpeedAt(kCruiseErpm) * 0.0199);
+  EXPECT_LE(turned, wheelSpeedAt(kCruiseErpm) * passed.count());
+
+  // Оценка вернулась — снова замер.
+  statuses(175, 1);
+  EXPECT_FALSE(handler_->speedHeld());
+  EXPECT_NEAR(handler_->getVelocityRadPerSec(), wheelSpeedAt(175), 1e-9);
+  EXPECT_EQ(handler_->speedDips(), 1u);
+}
+
+TEST_F(VescHandlerDipTest, DutyModeKeepsTheSpeedToo) {
+  handler_->setControlMode(ControlMode::DUTY);
+  handler_->setMaxRps(10.0);
+  ASSERT_TRUE(handler_->sendVelocity(kTwoPi * 0.24));  // duty 0,024
+  statuses(kCruiseErpm, 5);
+  statuses(kDipErpm, 1);
+  EXPECT_TRUE(handler_->speedHeld());
+  EXPECT_NEAR(handler_->getVelocityRadPerSec(), wheelSpeedAt(kCruiseErpm), 1e-9);
+}
+
+TEST_F(VescHandlerDipTest, WithoutADutyCommandEveryStatusIsTrusted) {
+  // Колесо катят рукой: команды не было.
+  statuses(kCruiseErpm, 5);
+  statuses(kDipErpm, 1);
+  EXPECT_FALSE(handler_->speedHeld());
+  EXPECT_NEAR(handler_->getVelocityRadPerSec(), wheelSpeedAt(kDipErpm), 1e-9);
+
+  // Команда на шину не ушла — VESC её не исполняет.
+  handler_->setSendFrameFunc([](const can_frame&) { return false; });
+  EXPECT_FALSE(handler_->sendDuty(kDriveDuty));
+  statuses(kCruiseErpm, 5);
+  statuses(kDipErpm, 1);
+  EXPECT_FALSE(handler_->speedHeld());
+}
+
+TEST_F(VescHandlerDipTest, StopCommandEndsTheHold) {
+  ASSERT_TRUE(handler_->sendDuty(kDriveDuty));
+  statuses(kCruiseErpm, 5);
+  statuses(kDipErpm, 1);
+  ASSERT_TRUE(handler_->speedHeld());
+  ASSERT_TRUE(handler_->sendVelocity(0.0));  // стоп интерфейса в режиме speed
+  statuses(50, 1);
+  EXPECT_FALSE(handler_->speedHeld());
+  EXPECT_NEAR(handler_->getVelocityRadPerSec(), wheelSpeedAt(50), 1e-9);
+}
+
+TEST_F(VescHandlerDipTest, RpmModeTrustsEveryStatus) {
+  handler_->setControlMode(ControlMode::RPM);
+  ASSERT_TRUE(handler_->sendVelocity(wheelSpeedAt(kCruiseErpm)));
+  statuses(kCruiseErpm, 5);
+  statuses(kDipErpm, 1);
+  EXPECT_FALSE(handler_->speedHeld());
+  EXPECT_NEAR(handler_->getVelocityRadPerSec(), wheelSpeedAt(kDipErpm), 1e-9);
+}
+
+TEST_F(VescHandlerDipTest, HoldTimeZeroIsOffAndInvalidValuesAreIgnored) {
+  handler_->setSpeedDipHold(kNaN);
+  handler_->setSpeedDipHold(-1.0);
+  ASSERT_TRUE(handler_->sendDuty(kDriveDuty));
+  statuses(kCruiseErpm, 5);
+  statuses(kDipErpm, 1);
+  EXPECT_TRUE(handler_->speedHeld()) << "осталось умолчание";
+
+  handler_->setSpeedDipHold(0.0);
+  statuses(kCruiseErpm, 5);
+  statuses(kDipErpm, 1);
+  EXPECT_FALSE(handler_->speedHeld());
+  EXPECT_NEAR(handler_->getVelocityRadPerSec(), wheelSpeedAt(kDipErpm), 1e-9);
+}
+
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

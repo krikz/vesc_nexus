@@ -55,6 +55,18 @@ void VescHandler::setMinDuty(double min_duty) {
   min_duty_ = min_duty;
 }
 
+void VescHandler::setSpeedDipHold(double seconds) {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  SpeedDipFilterConfig config = dip_filter_.config();
+  if (!std::isfinite(seconds) || seconds < 0.0) {
+    RCLCPP_WARN(logger(), "[%s] ignoring invalid speed dip hold=%g, keeping %g", label_.c_str(), seconds,
+                config.hold_time);
+    return;
+  }
+  config.hold_time = seconds;
+  dip_filter_ = SpeedDipFilter(config);
+}
+
 // ─── Команды ────────────────────────────────────────────────────────────────
 
 double VescHandler::motorRpsFor(double wheel_rad_s) const { return wheel_rad_s / kTwoPi * gear_ratio_; }
@@ -78,10 +90,8 @@ bool VescHandler::sendVelocity(double wheel_rad_s) {
     return false;
   }
 
-  const can_frame frame = (control_mode_ == ControlMode::RPM)
-                              ? createSetErpmFrame(can_id_, erpmFor(wheel_rad_s))
-                              : createSetDutyCycleFrame(can_id_, dutyFor(wheel_rad_s));
-  return send_frame_(frame);
+  if (control_mode_ == ControlMode::RPM) return send_frame_(createSetErpmFrame(can_id_, erpmFor(wheel_rad_s)));
+  return sendDuty(dutyFor(wheel_rad_s));
 }
 
 bool VescHandler::sendDuty(double duty) {
@@ -90,7 +100,9 @@ bool VescHandler::sendDuty(double duty) {
     RCLCPP_ERROR_ONCE(logger(), "[%s] non-finite duty (%g), not sending", label_.c_str(), duty);
     return false;
   }
-  return send_frame_(createSetDutyCycleFrame(can_id_, duty));
+  if (!send_frame_(createSetDutyCycleFrame(can_id_, duty))) return false;
+  commanded_duty_.store(duty, std::memory_order_relaxed);
+  return true;
 }
 
 double VescHandler::wheelSpeedAtFullDuty() const { return max_rps_ * kTwoPi / gear_ratio_; }
@@ -127,8 +139,12 @@ void VescHandler::processCanFrame(const can_frame& frame) {
 void VescHandler::updateMotion() {
   const auto now = std::chrono::steady_clock::now();
 
+  // Ложный провал eRPM (#6750) скорость и позицию не трогает; state_.erpm остаётся таким, каким его прислал VESC.
+  const double erpm = dip_filter_.update(std::chrono::duration<double>(now.time_since_epoch()).count(), state_.erpm,
+                                         commanded_duty_.load(std::memory_order_relaxed));
+
   // ERPM → механические об/мин вала мотора → рад/с колеса.
-  state_.speed_rpm = finite_or(state_.erpm / pole_pairs_);
+  state_.speed_rpm = finite_or(erpm / pole_pairs_);
   velocity_rad_s_ = finite_or(state_.speed_rpm * kTwoPi / 60.0 / gear_ratio_);
 
   if (have_status_) {
@@ -149,6 +165,16 @@ vesc_msgs::msg::VescState VescHandler::getLastState() const {
 double VescHandler::getVelocityRadPerSec() const {
   std::lock_guard<std::mutex> lock(state_mutex_);
   return velocity_rad_s_;
+}
+
+bool VescHandler::speedHeld() const {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  return dip_filter_.holding();
+}
+
+std::uint64_t VescHandler::speedDips() const {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  return dip_filter_.dips();
 }
 
 double VescHandler::getAccumulatedPosition() const {

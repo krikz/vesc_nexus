@@ -145,4 +145,23 @@ TEST(WheelTelemetry, BadNumbersAreSkipped) {
   EXPECT_EQ(f.count("vbat"), 0u);
 }
 
+TEST(WheelTelemetry, FalseDipsAreSummedOverTheWindow) {
+  WheelTelemetry telemetry({"left_front", "right_rear"}, 2.0);
+  const Cycle forward{0.44, 0.13, 0.024, 0.0002, false, true};
+  run(telemetry, 1.0, {forward, forward});
+  telemetry.addDips(0, 0);
+  telemetry.addDips(1, 2);
+  telemetry.addDips(1, 3);
+  telemetry.addDips(7, 1);  // такого колеса нет
+  auto line = run(telemetry, 1.0, {forward, forward});
+  ASSERT_TRUE(line.has_value());
+  EXPECT_EQ(fields(*line).at("left_front_dips"), "0");
+  EXPECT_EQ(fields(*line).at("right_rear_dips"), "5");
+
+  // Новое окно — новый счёт; фильтр выключен (addDips не зовут) — поля нет.
+  line = run(telemetry, 2.0, {forward, forward});
+  ASSERT_TRUE(line.has_value());
+  EXPECT_EQ(fields(*line).count("right_rear_dips"), 0u);
+}
+
 }  // namespace

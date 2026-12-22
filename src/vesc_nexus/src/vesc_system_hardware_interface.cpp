@@ -35,6 +35,8 @@ constexpr double kMaxVoltageScale = 1.5;
 /// Режим speed: регулятор у потолка дольше этого — строка в журнал, не чаще раза в kSaturationReportEvery.
 constexpr double kSaturationReportAfter = 1.0;   // с
 constexpr double kSaturationReportEvery = 30.0;  // с
+/// Дольше держать прежнюю скорость в провале eRPM нельзя: столько заклинившее колесо выглядело бы едущим.
+constexpr double kMaxSpeedDipHold = 1.0;  // с
 /// Сводка колёс в журнал (#4283): окно по умолчанию и с какой скорости колесо считается «на ходу».
 constexpr double kDefaultTelemetryPeriod = 15.0;  // с
 constexpr double kTelemetryMovingSpeed = 0.05;    // рад/с колеса (≈ 6 мм/с)
@@ -179,6 +181,9 @@ CallbackReturn VescSystemHardwareInterface::on_init(
     regulator.integral_limit = boundedDouble(hw, "speed_integral_limit", scope, regulator.integral_limit, 1.0);
     regulator.response_time = boundedDouble(hw, "speed_response_time", scope, regulator.response_time, 5.0);
     max_rps_voltage_ = hw.count("max_rps_voltage") != 0 ? positiveDouble(hw, "max_rps_voltage", scope, 1.0) : 0.0;
+    // Ложные провалы eRPM (#6750): сколько держать прежнюю скорость, с; 0 — верить каждому STATUS.
+    const double speed_dip_hold =
+        boundedDouble(hw, "speed_dip_hold", scope, SpeedDipFilterConfig{}.hold_time, kMaxSpeedDipHold);
     // Сводка колёс в журнал (#4283): окно, с; 0 — выключена.
     const double telemetry_period = boundedDouble(hw, "telemetry_log_period", scope, kDefaultTelemetryPeriod, 3600.0);
 
@@ -190,6 +195,10 @@ CallbackReturn VescSystemHardwareInterface::on_init(
                   "%.1f V (0 = no battery voltage correction)",
                   regulator.kp, regulator.ki, regulator.integral_limit, regulator.response_time, max_rps_voltage_);
       if (min_duty > 0.0) RCLCPP_INFO(logger(), "min_duty=%.3f is not used in speed mode", min_duty);
+    }
+    if (mode != ControlMode::RPM) {
+      RCLCPP_INFO(logger(), "speed_dip_hold=%.2fs: a false eRPM dip keeps the previous wheel speed (0 = off)",
+                  speed_dip_hold);
     }
     RCLCPP_INFO(logger(), "status_timeout=%.3fs status_recovery=%.2fs: no VESC status for longer stops every wheel",
                 status_timeout_, status_recovery_);
@@ -218,6 +227,7 @@ CallbackReturn VescSystemHardwareInterface::on_init(
     regulators_.assign(mode == ControlMode::SPEED ? n : 0, WheelSpeedRegulator(regulator));
     saturated_for_s_.assign(regulators_.size(), 0.0);
     since_report_s_.assign(regulators_.size(), kSaturationReportEvery);
+    reported_dips_.assign(mode != ControlMode::RPM && speed_dip_hold > 0.0 ? n : 0, 0);
     {
       std::lock_guard<std::mutex> lock(status_mutex_);
       status_age_s_.assign(n, std::numeric_limits<double>::quiet_NaN());
@@ -249,6 +259,7 @@ CallbackReturn VescSystemHardwareInterface::on_init(
       handler->setControlMode(mode);
       handler->setGearRatio(gear_ratio);
       handler->setMinDuty(min_duty);
+      handler->setSpeedDipHold(speed_dip_hold);
 
       if (mode != ControlMode::RPM) {
         // В режимах duty и speed скорость задаётся через калибровку: duty = motor_rps / max_rps (в speed это
@@ -492,6 +503,11 @@ void VescSystemHardwareInterface::recordTelemetry(double dt) {
       saturated = regulators_[i].saturated();
     }
     telemetry_->add(i, dt, speed, hw_efforts_[i], hw_duties_[i], correction, saturated, moving);
+    if (i < reported_dips_.size()) {
+      const std::uint64_t dips = handlers_[i]->speedDips();
+      telemetry_->addDips(i, dips - reported_dips_[i]);
+      reported_dips_[i] = dips;
+    }
   }
   telemetry_->addBattery(hw_battery_voltage_);
   if (const auto line = telemetry_->tick(dt)) RCLCPP_INFO(logger(), "%s", line->c_str());
@@ -508,7 +524,10 @@ double VescSystemHardwareInterface::speedAtFullDuty(std::size_t i) const {
 double VescSystemHardwareInterface::regulatedDuty(std::size_t i, double cmd, double dt) {
   // Скорость — прямо из обработчика: STATUS мог прийти уже после read() этого цикла.
   const double measured = handlers_[i]->getVelocityRadPerSec();
-  const double duty = regulators_[i].update(cmd, measured, speedAtFullDuty(i), dt);
+  // Ложный провал eRPM (#6750): прежняя скорость годится наружу, но мерить по ней ошибку нельзя — регулятор считает,
+  // что замера нет, и держит набранную поправку.
+  const double feedback = handlers_[i]->speedHeld() ? std::numeric_limits<double>::quiet_NaN() : measured;
+  const double duty = regulators_[i].update(cmd, feedback, speedAtFullDuty(i), dt);
 
   const double step = std::isfinite(dt) && dt > 0.0 ? dt : 0.0;
   since_report_s_[i] = std::min(since_report_s_[i] + step, kSaturationReportEvery);
