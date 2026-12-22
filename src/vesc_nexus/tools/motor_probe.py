@@ -7,8 +7,10 @@
   отдаёт состояние датчиков в каждой точке. Сектора инструмент считает сам: у исправных датчиков их шесть по ~60°.
   Вывод прошивки печатается рядом, но верить ему на дребезге нельзя: он берёт первые семь переходов и три перехода
   на одном фронте принимает за сдвиг датчиков («significantly misaligned»).
-* ``duty`` — постоянный duty мимо регулятора: скорость, ток холостого хода и провалы скорости. Интервалы между
-  провалами даны в электрических оборотах: близко к целым — причина в датчике, обмотке или драйвере, а не в редукторе.
+* ``duty`` — постоянный duty мимо регулятора: скорость, ток холостого хода и провалы скорости. Провал в STATUS ещё не
+  остановка колеса: на малом ходу опоздавший фронт датчика сбивает оценку скорости прошивки 6.05, а ротор идёт ровно.
+  Судит тахометр (STATUS_5): он считает шаги ротора и от этой оценки не зависит. По нему же — места провалов на роторе:
+  каждое — магниты, на которых фронт датчика опаздывает.
 * ``rl`` — сопротивление и индуктивность обмоток (``COMM_DETECT_MOTOR_R_L``): импульсы тока, ротор почти на месте.
 * ``hall-table`` — таблица холлов FOC (``COMM_DETECT_HALL_FOC``): сравнить с той, что показывает ``read_mcconf.py``.
 * ``terminal`` — команды терминала VESC, которые только читают: ``faults``, ``uptime``, ``hw_status``, ``foc_state``…
@@ -25,7 +27,7 @@
 
     python3 motor_probe.py terminal --ids 49 94 81 124 --command faults
     python3 motor_probe.py hall --ids 49 --runs 3 --wheels-up
-    python3 motor_probe.py duty --ids 124 94 --duty 0.03 --seconds 5 --wheels-up
+    python3 motor_probe.py duty --ids 124 94 --duty 0.03 --wheels-up
 
 Печатает JSON по строке на пробу; код выхода 1, если хоть одна не вышла.
 """
@@ -80,6 +82,11 @@ BOUNCE_DEG = 20.0
 DIP_LOW = 0.5  # провал: скорость ниже половины медианы...
 DIP_RECOVERED = 0.8  # ...и кончился, когда вернулась выше 0,8
 MIN_STATUSES = 20
+#: Меньше потерянного в провалах пути тахометр (шаг 1/6 эл. оборота, 5 раз в секунду) не рассудит.
+MIN_LOST_TURNS = 0.8
+SAME_PLACE_TURNS = 0.35  # провалы ближе — одно место ротора
+
+ROTOR_POLE_PAIRS = 10  # мотор-колёса Rob Box: рисунок провалов повторяется каждые 10 эл. оборотов тахометра
 
 Point = Tuple[float, int]
 
@@ -118,7 +125,81 @@ def analyze_hall(points: Sequence[Point]) -> dict:
     return result
 
 
-def analyze_run(statuses: Sequence[vesc_can.VescStatus], settle_s: float) -> dict:
+def find_dips(steady: Sequence[vesc_can.VescStatus], median: float) -> List[dict]:
+    """Провалы скорости: момент дна, глубина, путь, недосчитанный против ровного хода (эл. обороты), и ток."""
+    dips: List[dict] = []
+    inside = False
+    for before, item in zip(steady, steady[1:]):
+        ratio = abs(item.erpm) / median
+        if not inside and ratio < DIP_LOW:
+            inside = True
+            dips.append({"at": item.timestamp, "ratio": ratio, "lost_turns": 0.0, "currents": []})
+        if inside:
+            dip = dips[-1]
+            if ratio < dip["ratio"]:
+                dip.update(at=item.timestamp, ratio=ratio)
+            missing = median - (abs(before.erpm) + abs(item.erpm)) / 2.0
+            dip["lost_turns"] += missing * (item.timestamp - before.timestamp) / 60.0
+            dip["currents"].append(abs(item.current))
+            inside = ratio <= DIP_RECOVERED
+    return dips
+
+
+def turns_at(tachometer: Sequence[Point], moment: float) -> float:
+    """Электрические обороты по тахометру в момент между двумя отсчётами."""
+    for (start, first), (stop, last) in zip(tachometer, tachometer[1:]):
+        if start <= moment <= stop:
+            steps = first + (last - first) * (moment - start) / (stop - start)
+            return steps / vesc_can.TACHOMETER_STEPS_PER_TURN
+    raise ValueError("момент вне записи тахометра")
+
+
+def rotor_places(turns: Iterable[float], pole_pairs: int) -> List[dict]:
+    """Места провалов на роторе: пара полюсов, на которую они приходятся, и сколько их там."""
+    groups: List[List[float]] = []
+    for place in sorted(turn % pole_pairs for turn in turns):
+        if groups and place - groups[-1][-1] < SAME_PLACE_TURNS:
+            groups[-1].append(place)
+        else:
+            groups.append([place])
+    if len(groups) > 1 and groups[0][0] + pole_pairs - groups[-1][-1] < SAME_PLACE_TURNS:  # место на стыке оборота
+        groups[0] = [place - pole_pairs for place in groups.pop()] + groups[0]
+    return [{"pole_pair": round(round(statistics.fmean(group), 1) % pole_pairs, 1), "dips": len(group)}
+            for group in groups]
+
+
+def judge_dips(steady: Sequence[vesc_can.VescStatus], dips: Sequence[dict], tachometer: Sequence[Point],
+               pole_pairs: int) -> dict:
+    """Стоит ли за провалами колесо: тахометр против интеграла скорости между первым и последним его отсчётом."""
+    covered = [item for item in tachometer if steady[0].timestamp <= item[0] <= steady[-1].timestamp]
+    if len(covered) < 2:
+        return {"verdict": "провалы есть, но VESC не шлёт STATUS_5 — без тахометра не понять, замедлялось ли колесо"}
+    start, stop = covered[0][0], covered[-1][0]
+    dips = [dip for dip in dips if start <= dip["at"] <= stop]
+    turns = abs(covered[-1][1] - covered[0][1]) / vesc_can.TACHOMETER_STEPS_PER_TURN
+    by_erpm = sum((abs(before.erpm) + abs(item.erpm)) / 2.0 * (item.timestamp - before.timestamp) / 60.0
+                  for before, item in zip(steady, steady[1:]) if start <= before.timestamp and item.timestamp <= stop)
+    in_dips = sum(dip["lost_turns"] for dip in dips)
+    dip_turns = [turns_at(covered, dip["at"]) for dip in dips]
+    result = {
+        "tachometer_turns": round(turns, 1),
+        "erpm_turns": round(by_erpm, 1),
+        "turns_missing_in_dips": round(in_dips, 1),
+        "electrical_turns_between_dips": [round(abs(later - earlier), 1)
+                                          for earlier, later in zip(dip_turns, dip_turns[1:])],
+        "rotor_places": rotor_places(dip_turns, pole_pairs),
+    }
+    if in_dips < MIN_LOST_TURNS:
+        result["verdict"] = "провалов мало, чтобы тахометр рассудил, — повторить дольше"
+    elif turns - by_erpm >= in_dips / 2.0:
+        result["verdict"] = "ошибается оценка скорости в VESC: по тахометру колесо шло ровно"
+    else:
+        result["verdict"] = "колесо и правда замедляется: тахометр сходится со скоростью"
+    return result
+
+
+def analyze_run(statuses: Sequence[vesc_can.VescStatus], settle_s: float, tachometer: Sequence[Point] = (),
+                pole_pairs: int = ROTOR_POLE_PAIRS) -> dict:
     """Скорость, ток и провалы скорости за пробу постоянным duty; разгон settle_s не считается."""
     steady = [item for item in statuses if item.timestamp - statuses[0].timestamp >= settle_s]
     if len(steady) < MIN_STATUSES:
@@ -130,26 +211,15 @@ def analyze_run(statuses: Sequence[vesc_can.VescStatus], settle_s: float) -> dic
               "current_mean_a": round(statistics.fmean(currents), 2), "current_max_a": round(max(currents), 2)}
     if median < STANDSTILL_ERPM:
         return {**result, "error": "колесо стоит"}
-    dips: List[Tuple[float, float]] = []
-    inside = False
-    for item, speed in zip(steady, speeds):
-        ratio = speed / median
-        if not inside and ratio < DIP_LOW:
-            inside = True
-            dips.append((item.timestamp, ratio))
-        elif inside:
-            if ratio < dips[-1][1]:
-                dips[-1] = (item.timestamp, ratio)
-            inside = ratio <= DIP_RECOVERED
-    turns_per_second = median / 60.0
+    dips = find_dips(steady, median)
+    result.update({"seconds": round(steady[-1].timestamp - steady[0].timestamp, 1), "dips": len(dips)})
+    if not dips:
+        return {**result, "verdict": "провалов нет"}
     result.update({
-        "seconds": round(steady[-1].timestamp - steady[0].timestamp, 1),
-        "dips": len(dips),
-        "deepest_dip": round(min((ratio for _, ratio in dips), default=1.0), 2),
-        "electrical_turns_between_dips": [round((later[0] - earlier[0]) * turns_per_second, 1)
-                                          for earlier, later in zip(dips, dips[1:])],
+        "deepest_dip": round(min(dip["ratio"] for dip in dips), 2),
+        "current_in_dips_a": round(statistics.fmean(amps for dip in dips for amps in dip["currents"]), 2),
     })
-    return result
+    return {**result, **judge_dips(steady, dips, tachometer, pole_pairs)}
 
 
 def parse_motor_rl(payload: bytes) -> dict:
@@ -190,14 +260,17 @@ def duty_frame(vesc_id: int, duty: float) -> Tuple[int, bytes]:
     return can_tool.make_can_id(vesc_can.CAN_PACKET_SET_DUTY, vesc_id), vesc_can.encode_duty(duty)
 
 
-def open_watch(iface: str, vesc_id: int) -> socket.socket:
-    """Сокет, который слышит STATUS этого VESC и команды мотору, адресованные ему кем угодно."""
-    sock = socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
+def watch_filters(vesc_id: int) -> bytes:
+    """Фильтры сокета наблюдения: STATUS и тахометр этого VESC и команды мотору, адресованные ему кем угодно."""
     mask = can_tool.CAN_EFF_FLAG | can_tool.CAN_EFF_MASK
-    packets = (vesc_can.CAN_PACKET_STATUS,) + MOTOR_COMMAND_PACKETS
-    filters = b"".join(struct.pack("=II", can_tool.CAN_EFF_FLAG | can_tool.make_can_id(packet, vesc_id), mask)
-                       for packet in packets)
-    sock.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_FILTER, filters)
+    packets = (vesc_can.CAN_PACKET_STATUS, vesc_can.CAN_PACKET_STATUS_5) + MOTOR_COMMAND_PACKETS
+    return b"".join(struct.pack("=II", can_tool.CAN_EFF_FLAG | can_tool.make_can_id(packet, vesc_id), mask)
+                    for packet in packets)
+
+
+def open_watch(iface: str, vesc_id: int) -> socket.socket:
+    sock = socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
+    sock.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_FILTER, watch_filters(vesc_id))
     sock.bind((iface,))
     return sock
 
@@ -292,18 +365,24 @@ def probe_hall(sock, vesc_id: int, sender_id: int, current: float) -> Tuple[dict
     return {"current_a": current, **analyze_hall(points), "firmware": firmware}, points
 
 
-def probe_duty(sock, watch, vesc_id: int, duty: float, seconds: float,
-               settle_s: float) -> Tuple[dict, List[vesc_can.VescStatus]]:
+def probe_duty(sock, watch, vesc_id: int, duty: float, seconds: float, settle_s: float,
+               pole_pairs: int) -> Tuple[dict, List[vesc_can.VescStatus], List[Point]]:
+    """Вывод, статусы и отсчёты тахометра (время, шаги)."""
     statuses: List[vesc_can.VescStatus] = []
+    tachometer: List[Point] = []
     command = duty_frame(vesc_id, duty)
     try:
         started = time.monotonic()
         while time.monotonic() - started < seconds:
             set_mcconf.send_frames(sock, [command])
             for can_id, data in receive(watch, time.monotonic() + SEND_PERIOD_S):
-                status = vesc_can.parse_status(can_id, data, pole_pairs=1, timestamp=time.monotonic())
+                now = time.monotonic()
+                status = vesc_can.parse_status(can_id, data, pole_pairs=1, timestamp=now)
+                steps = vesc_can.parse_tachometer(can_id, data)
                 if status is not None:
                     statuses.append(status)
+                elif steps is not None:
+                    tachometer.append((now, steps))
                 elif (can_id, data) != command:
                     raise ValueError(f"колесом стала управлять другая программа: {can_id:#x}, данные {data.hex()}")
     finally:
@@ -312,7 +391,7 @@ def probe_duty(sock, watch, vesc_id: int, duty: float, seconds: float,
             time.sleep(SEND_PERIOD_S)
     if not statuses:
         raise ValueError("VESC замолчал во время пробы")
-    return {"duty": duty, **analyze_run(statuses, settle_s)}, statuses
+    return {"duty": duty, **analyze_run(statuses, settle_s, tachometer, pole_pairs)}, statuses, tachometer
 
 
 # ─── Командная строка ───────────────────────────────────────────────────────
@@ -338,8 +417,9 @@ def build_parser() -> argparse.ArgumentParser:
     modes.add_parser("rl", parents=[common, moving], help="сопротивление и индуктивность обмоток")
     duty = modes.add_parser("duty", parents=[common, moving], help="постоянный duty: ток, скорость, провалы")
     duty.add_argument("--duty", type=float, default=0.03, help=f"не больше {MAX_DUTY} по модулю")
-    duty.add_argument("--seconds", type=float, default=5.0)
+    duty.add_argument("--seconds", type=float, default=20.0, help="короче — тахометру не хватит провалов для вывода")
     duty.add_argument("--settle", type=float, default=0.7, help="разгон, который не считается, с")
+    duty.add_argument("--pole-pairs", type=int, default=ROTOR_POLE_PAIRS, help="пар полюсов ротора, для мест провалов")
     return parser
 
 
@@ -352,6 +432,8 @@ def check_arguments(parser: argparse.ArgumentParser, args: argparse.Namespace) -
         parser.error("--runs — не меньше 1")
     if args.mode == "duty" and not (0 < abs(args.duty) <= MAX_DUTY and args.settle < args.seconds <= MAX_SECONDS):
         parser.error(f"--duty — до {MAX_DUTY} по модулю и не ноль, --seconds — больше --settle и до {MAX_SECONDS:.0f}")
+    if args.mode == "duty" and args.pole_pairs < 1:
+        parser.error("--pole-pairs — не меньше 1")
 
 
 def probe_motor(sock, watch, vesc_id: int, args: argparse.Namespace) -> Tuple[dict, dict]:
@@ -364,9 +446,11 @@ def probe_motor(sock, watch, vesc_id: int, args: argparse.Namespace) -> Tuple[di
         return {"current_a": args.current, **parse_hall_table(ask(sock, vesc_id, args.sender, payload, 40.0))}, {}
     if args.mode == "rl":
         return parse_motor_rl(ask(sock, vesc_id, args.sender, bytes([COMM_DETECT_MOTOR_R_L]), 30.0)), {}
-    result, statuses = probe_duty(sock, watch, vesc_id, args.duty, args.seconds, args.settle)
+    result, statuses, tachometer = probe_duty(sock, watch, vesc_id, args.duty, args.seconds, args.settle,
+                                              args.pole_pairs)
     first = statuses[0].timestamp
-    return result, {"statuses": [[round(item.timestamp - first, 3), item.erpm, item.current] for item in statuses]}
+    return result, {"statuses": [[round(item.timestamp - first, 3), item.erpm, item.current] for item in statuses],
+                    "tachometer": [[round(moment - first, 3), steps] for moment, steps in tachometer]}
 
 
 def probe(vesc_id: int, args: argparse.Namespace) -> Tuple[dict, dict]:

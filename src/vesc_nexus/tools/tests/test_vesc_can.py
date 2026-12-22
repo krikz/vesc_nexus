@@ -13,6 +13,7 @@ from vesc_can import (  # noqa: E402
     CAN_PACKET_SET_POS,
     CAN_PACKET_SET_RPM,
     CAN_PACKET_STATUS,
+    CAN_PACKET_STATUS_5,
     CanBusError,
     VescBus,
     encode_duty,
@@ -20,6 +21,7 @@ from vesc_can import (  # noqa: E402
     encode_position_deg,
     make_can_id,
     parse_status,
+    parse_tachometer,
     split_can_id,
 )
 
@@ -88,6 +90,13 @@ def test_parse_status_ignores_other_packets_and_short_frames():
 def test_parse_status_rejects_bad_pole_pairs():
     with pytest.raises(ValueError):
         parse_status(make_can_id(CAN_PACKET_STATUS, 1), status_payload(1), pole_pairs=0)
+
+
+def test_parse_tachometer_reads_signed_steps_of_status_5_only():
+    payload = struct.pack(">ihh", -640, 294, 0)  # шаги, напряжение × 10, резерв
+    assert parse_tachometer(make_can_id(CAN_PACKET_STATUS_5, 124), payload) == -640
+    assert parse_tachometer(make_can_id(CAN_PACKET_STATUS, 124), payload) is None
+    assert parse_tachometer(make_can_id(CAN_PACKET_STATUS_5, 124), b"\x00\x01") is None
 
 
 # ─── VescBus: учёт ошибок без железа ────────────────────────────────────────

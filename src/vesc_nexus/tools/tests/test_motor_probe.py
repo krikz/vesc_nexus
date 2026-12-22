@@ -68,17 +68,55 @@ def run_statuses(speed_at, seconds=5.0, current=0.3):
                                 timestamp=100.0 + index / 50.0) for index in range(int(seconds * 50))]
 
 
-def test_dips_once_per_electrical_turn_are_counted_in_turns():
-    # 180 eRPM — оборот за 1/3 с; провал на 60 мс в каждом
-    result = tool.analyze_run(run_statuses(lambda moment: 20.0 if moment % (1 / 3) < 0.06 else 180.0), settle_s=0.7)
-    assert result["erpm_median"] == 180.0 and result["deepest_dip"] == 0.11 and result["dips"] >= 12
-    assert all(0.9 <= turns <= 1.1 for turns in result["electrical_turns_between_dips"])
+def run_tachometer(speed_at, seconds=20.0):
+    """Тахометр ротора со скоростью speed_at(время), эл. об/мин: 6 шагов на оборот, 5 отсчётов в секунду."""
+    turns = 0.0
+    readings = []
+    for index in range(int(seconds * 50)):
+        if index % 10 == 0:
+            readings.append((100.0 + index / 50.0, int(turns * 6)))
+        turns += speed_at(index / 50.0) / 60.0 / 50.0
+    return readings
+
+
+def speed_with_dips(moment):
+    """Как VESC 49 22.12.2026: 200 eRPM, и раз в оборот ротора (10 эл. оборотов, 3 с) — провал на 0,12 с до 20."""
+    return 20.0 if 1.0 <= moment % 3.0 < 1.12 else 200.0
+
+
+def test_a_dip_of_the_estimate_is_not_a_stopped_wheel():
+    result = tool.analyze_run(run_statuses(speed_with_dips, seconds=20.0), 0.7, run_tachometer(lambda moment: 200.0))
+    assert result["dips"] == 7 and result["deepest_dip"] == 0.1 and result["erpm_median"] == 200.0
+    assert result["verdict"].startswith("ошибается оценка скорости")
+    assert result["tachometer_turns"] - result["erpm_turns"] == pytest.approx(result["turns_missing_in_dips"], abs=0.4)
+    assert result["electrical_turns_between_dips"] == [pytest.approx(10.0, abs=0.2)] * 6
+    assert result["rotor_places"] == [{"pole_pair": pytest.approx(3.4, abs=0.2), "dips": 7}]
+
+
+def test_a_wheel_that_does_slow_down_is_told_by_the_tachometer():
+    statuses = run_statuses(speed_with_dips, seconds=20.0)
+    result = tool.analyze_run(statuses, 0.7, run_tachometer(speed_with_dips))
+    assert result["dips"] == 7 and result["verdict"].startswith("колесо и правда замедляется")
+
+
+@pytest.mark.parametrize("seconds,tachometer,verdict", [
+    (20.0, [], "STATUS_5"),
+    (5.0, run_tachometer(lambda moment: 200.0, 5.0), "повторить дольше"),
+])
+def test_dips_are_not_judged_without_evidence(seconds, tachometer, verdict):
+    result = tool.analyze_run(run_statuses(speed_with_dips, seconds=seconds), 0.7, tachometer)
+    assert result["dips"] >= 1 and verdict in result["verdict"]
+
+
+def test_a_place_on_the_seam_of_the_rotor_turn_is_one_place():
+    assert tool.rotor_places([9.9, 25.0, 10.05, 0.1, 19.95], 10) == [{"pole_pair": 0.0, "dips": 4},
+                                                                     {"pole_pair": 5.0, "dips": 1}]
 
 
 def test_steady_run_has_no_dips_and_the_start_is_not_counted():
     result = tool.analyze_run(run_statuses(lambda moment: -217.0 if moment > 0.5 else 0.0), settle_s=0.7)
     assert result["dips"] == 0 and result["erpm_median"] == 217.0 and result["current_mean_a"] == 0.3
-    assert "error" not in result
+    assert result["verdict"] == "провалов нет" and "error" not in result
 
 
 def test_a_wheel_that_does_not_turn_is_an_error():
@@ -126,6 +164,19 @@ def test_duty_is_limited():
     assert tool.duty_frame(49, 0.03) == (49, struct.pack(">i", 3000))
     with pytest.raises(ValueError):
         tool.duty_frame(49, 0.21)
+
+
+def test_watch_hears_only_its_vesc():
+    filters = list(struct.iter_unpack("=II", tool.watch_filters(49)))
+    assert all(mask & 0x20000000 == 0 for _, mask in filters)  # с битом ошибок в маске сокет слышит только их
+
+    def heard(packet, vesc_id):
+        can_id = can_tool.CAN_EFF_FLAG | can_tool.make_can_id(packet, vesc_id)
+        return any(can_id & mask == wanted & mask for wanted, mask in filters)
+
+    watched = (vesc_can.CAN_PACKET_STATUS, vesc_can.CAN_PACKET_STATUS_5) + tool.MOTOR_COMMAND_PACKETS
+    assert all(heard(packet, 49) and not heard(packet, 94) for packet in watched)
+    assert not heard(16, 49)  # STATUS_4: температуры пробе не нужны
 
 
 # ─── Пробы на подменённой шине ──────────────────────────────────────────────
@@ -181,6 +232,10 @@ def status_frame(erpm, vesc_id=49):
     return can_tool.make_can_id(vesc_can.CAN_PACKET_STATUS, vesc_id), struct.pack(">ihh", erpm, 3, 30)
 
 
+def tachometer_frame(steps, vesc_id=49):
+    return can_tool.make_can_id(vesc_can.CAN_PACKET_STATUS_5, vesc_id), struct.pack(">ihh", steps, 294, 0)
+
+
 def reply_frames(payload, vesc_id=49):
     """Ответ VESC инструменту теми же кадрами, что у прошивки."""
     if len(payload) <= 6:
@@ -226,9 +281,11 @@ def test_probe_starts_only_on_a_free_standing_wheel(clock, frame, reason):
 
 def test_duty_probe_ends_with_zeros(clock):
     sock = FakeSocket(clock)
-    frames = iter([status_frame(200), None] * 1000)
-    result, statuses = tool.probe_duty(sock, FakeSocket(clock, lambda: next(frames)), 49, 0.03, 5.0, 0.7)
+    frames = (frame for steps in range(1000) for frame in (status_frame(200), tachometer_frame(steps), None))
+    watch = FakeSocket(clock, lambda: next(frames))
+    result, statuses, tachometer = tool.probe_duty(sock, watch, 49, 0.03, 5.0, 0.7, 10)
     assert result["dips"] == 0 and result["erpm_median"] == 200 and len(statuses) > 200
+    assert [steps for _, steps in tachometer] == list(range(len(statuses)))
     assert {can_id for can_id, _ in sock.sent} == {49}  # только CAN_PACKET_SET_DUTY этому VESC
     assert {data for _, data in sock.sent[:-tool.STOP_FRAMES]} == {struct.pack(">i", 3000)}
     assert [data for _, data in sock.sent[-tool.STOP_FRAMES:]] == [bytes(4)] * tool.STOP_FRAMES
@@ -239,7 +296,7 @@ def test_duty_probe_yields_to_another_program(clock):
     own = tool.duty_frame(49, 0.03)  # свои кадры сокет слышит тоже: SocketCAN отдаёт их всем на плате
     frames = iter([own, status_frame(200), None] * 10 + [(own[0], bytes(4))])
     with pytest.raises(ValueError, match="другая программа"):
-        tool.probe_duty(sock, FakeSocket(clock, lambda: next(frames)), 49, 0.03, 5.0, 0.7)
+        tool.probe_duty(sock, FakeSocket(clock, lambda: next(frames)), 49, 0.03, 5.0, 0.7, 10)
     assert [data for _, data in sock.sent[-tool.STOP_FRAMES:]] == [bytes(4)] * tool.STOP_FRAMES
 
 
@@ -250,7 +307,7 @@ def test_interrupted_duty_probe_still_ends_with_zeros(clock):
         raise KeyboardInterrupt
 
     with pytest.raises(KeyboardInterrupt):
-        tool.probe_duty(sock, FakeSocket(clock, interrupt), 49, 0.03, 5.0, 0.7)
+        tool.probe_duty(sock, FakeSocket(clock, interrupt), 49, 0.03, 5.0, 0.7, 10)
     assert [data for _, data in sock.sent] == [struct.pack(">i", 3000)] + [bytes(4)] * tool.STOP_FRAMES
 
 
@@ -292,6 +349,7 @@ def test_terminal_prints_the_answer_and_refuses_other_commands(clock):
     (["duty", "--wheels-up", "--duty", "0"], "--duty"),
     (["duty", "--wheels-up", "--duty", "0.5"], "--duty"),
     (["duty", "--wheels-up", "--seconds", "0.5"], "--seconds"),
+    (["duty", "--wheels-up", "--pole-pairs", "0"], "--pole-pairs"),
 ])
 def test_unsafe_arguments_are_refused_before_the_bus_is_opened(monkeypatch, capsys, arguments, message):
     monkeypatch.setattr(tool.can_tool, "open_socket", lambda *unused: pytest.fail("шина открыта"))
@@ -330,7 +388,7 @@ def test_every_wheel_gets_a_line_and_a_silent_one_no_current(bus, capsys, tmp_pa
     assert silent["id"] == 94 and "не шлёт STATUS" in silent["error"]
     assert bus[1].sent == []
     saved = [json.loads(line) for line in save.read_text(encoding="utf-8").splitlines()]
-    assert len(saved[0]["statuses"]) > 100 and saved[1]["error"] == silent["error"]
+    assert len(saved[0]["statuses"]) > 100 and saved[0]["tachometer"] == [] and saved[1]["error"] == silent["error"]
 
 
 def test_interrupt_is_reported_with_its_own_exit_code(bus, monkeypatch, capsys):

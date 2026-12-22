@@ -17,11 +17,13 @@ CAN_PACKET_SET_DUTY = 0
 CAN_PACKET_SET_RPM = 3
 CAN_PACKET_SET_POS = 4
 CAN_PACKET_STATUS = 9
+CAN_PACKET_STATUS_5 = 27
 
 DUTY_SCALE = 100_000          # duty × 100000
 POSITION_SCALE = 1_000_000    # градусы × 1e6
 STATUS_CURRENT_SCALE = 10.0   # int16 → А
 STATUS_DUTY_SCALE = 1000.0    # int16 → доля 0..1
+TACHOMETER_STEPS_PER_TURN = 6  # шаг тахометра — 60° электрического оборота
 
 #: Сколько подряд идущих ошибок CAN считаем «шина нестабильна».
 MAX_CONSECUTIVE_CAN_ERRORS = 10
@@ -96,6 +98,14 @@ def parse_status(can_id: int, data: bytes, pole_pairs: int,
         duty=duty,
         timestamp=time.time() if timestamp is None else timestamp,
     )
+
+
+def parse_tachometer(can_id: int, data: bytes) -> Optional[int]:
+    """Тахометр из CAN_PACKET_STATUS_5: шаги с включения VESC, со знаком. None — если это другой пакет."""
+    packet_id, _ = split_can_id(can_id)
+    if packet_id != CAN_PACKET_STATUS_5 or len(data) < 4:
+        return None
+    return struct.unpack(">i", data[0:4])[0]
 
 
 # ─── Шина ───────────────────────────────────────────────────────────────────
