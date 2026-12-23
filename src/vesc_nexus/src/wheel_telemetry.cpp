@@ -34,11 +34,10 @@ void WheelTelemetry::add(std::size_t i, double dt, double speed, double current,
   if (!enabled() || i >= wheels_.size() || !moving || step(dt) <= 0.0) return;
   if (!std::isfinite(speed) || !std::isfinite(current) || !std::isfinite(duty)) return;
   auto& wheel = wheels_[i];
-  const double direction = speed < 0.0 ? -1.0 : 1.0;
   wheel.cycles += 1.0;
   wheel.speed_sum += std::abs(speed);
   wheel.speed_max = std::max(wheel.speed_max, std::abs(speed));
-  wheel.current_sum += current * direction;
+  wheel.current_sum += current;  // знак уже от VESC: тянет — плюс, тормозит — минус
   wheel.current_peak = std::max(wheel.current_peak, std::abs(current));
   wheel.duty_sum += std::abs(duty);
   if (std::isfinite(correction)) {
