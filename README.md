@@ -271,7 +271,7 @@ diff_drive_controller:
 - **Сводка колёс в журнал.** Раз в `telemetry_log_period` секунд, если колёса крутились хотя бы 1 с: строка logfmt
   `wheel_telemetry window_s=15.0 moving_s=12.3 vbat=40.9 left_front_w=1.750 left_front_wmax=… left_front_i=… left_front_ipk=…
   left_front_duty=… left_front_corr=+0.0002 left_front_sat=0.00 left_front_dips=0 …` — по колесу (имя joint без `_wheel_joint`): средняя и
-  наибольшая |скорость| (рад/с), средний ток со знаком по направлению вращения и пик |тока| (А), средний |duty| из STATUS,
+  наибольшая |скорость| (рад/с), средний ток (А; тянет — плюс, тормозит — минус, и вперёд, и назад) и пик |тока|, средний |duty| из STATUS,
   в режиме `speed` — средняя поправка регулятора и доля времени у потолка, `dips` — сколько было ложных провалов eRPM
   (`speed_dip_hold=0` — поля нет). В Loki/Grafana: `{container="ros2-control"} |= "wheel_telemetry" | logfmt`.
   Тугое колесо видно по току и поправке.

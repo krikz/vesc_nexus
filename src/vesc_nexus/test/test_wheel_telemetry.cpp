@@ -87,16 +87,34 @@ TEST(WheelTelemetry, OneLinePerWindowOfMotionWithMeans) {
   EXPECT_EQ(f.at("left_front_sat"), "0.00");
 }
 
-TEST(WheelTelemetry, CurrentSignFollowsTheDirectionOfRotation) {
+// Знак тока ставит сам VESC (FW 6.05, mcpwm_foc_get_tot_current_filtered): тянет — плюс, тормозит — минус, в обе
+// стороны. До 2.5.1 он ещё раз умножался на направление вращения, и тяга при езде назад выходила с минусом.
+TEST(WheelTelemetry, CurrentSignTellsPullingFromBrakingInBothDirections) {
+  for (const double direction : {1.0, -1.0}) {
+    SCOPED_TRACE(direction > 0.0 ? "вперёд" : "назад");
+    WheelTelemetry telemetry({"w"}, 2.0);
+    auto line = run(telemetry, 2.0, {{direction, 0.5, direction * 0.05, kNan, false, true}});
+    ASSERT_TRUE(line.has_value());
+    auto f = fields(*line);
+    EXPECT_EQ(f.at("w_i"), "0.50") << "колесо тянет";
+    EXPECT_EQ(f.at("w_ipk"), "0.50");
+    EXPECT_EQ(f.at("w_w"), "1.000");
+    EXPECT_EQ(f.count("w_corr"), 0u) << "без регулятора полей поправки нет";
+
+    line = run(telemetry, 2.0, {{direction, -0.3, direction * 0.05, kNan, false, true}});
+    ASSERT_TRUE(line.has_value());
+    f = fields(*line);
+    EXPECT_EQ(f.at("w_i"), "-0.30") << "колесо тормозит";
+    EXPECT_EQ(f.at("w_ipk"), "0.30");
+  }
+}
+
+TEST(WheelTelemetry, ReversingWithinTheWindowDoesNotCancelTheCurrent) {
   WheelTelemetry telemetry({"w"}, 2.0);
-  // Назад: скорость и ток VESC отрицательные — мотор тянет, в сводке «+».
-  auto line = run(telemetry, 2.0, {{-1.0, -0.5, -0.05, kNan, false, true}});
+  run(telemetry, 1.0, {{1.0, 0.5, 0.05, kNan, false, true}});
+  const auto line = run(telemetry, 1.0, {{-1.0, 0.5, -0.05, kNan, false, true}});
   ASSERT_TRUE(line.has_value());
-  const auto f = fields(*line);
-  EXPECT_EQ(f.at("w_i"), "0.50");
-  EXPECT_EQ(f.at("w_ipk"), "0.50");
-  EXPECT_EQ(f.at("w_w"), "1.000");
-  EXPECT_EQ(f.count("w_corr"), 0u) << "без регулятора полей поправки нет";
+  EXPECT_EQ(fields(*line).at("w_i"), "0.50");
 }
 
 TEST(WheelTelemetry, BriefMotionBelowTheMinimumWritesNothing) {

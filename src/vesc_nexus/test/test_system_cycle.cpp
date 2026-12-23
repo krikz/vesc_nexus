@@ -696,11 +696,11 @@ protected:
     return robotUrdf("<param name=\"max_rps_voltage\">" + std::to_string(kMaxRpsVoltage) + "</param>", "speed");
   }
 
-  /// Цикл, в котором каждое колесо «крутится» с заданной скоростью (рад/с): STATUS с соответствующим eRPM.
-  void cycleWithWheelsAt(double wheel_rad_s) {
+  /// Цикл, в котором каждое колесо «крутится» с заданной скоростью (рад/с): STATUS с соответствующим eRPM и током.
+  void cycleWithWheelsAt(double wheel_rad_s, int16_t current_x10 = 0) {
     for (const auto& [joint, can_id] : kJoints) {
       (void)joint;
-      last_status_[can_id] = statusFrame(can_id, erpmAt(wheel_rad_s), 0);
+      last_status_[can_id] = statusFrame(can_id, erpmAt(wheel_rad_s), current_x10);
     }
     cycle();
   }
@@ -952,6 +952,19 @@ TEST_F(VescSystemCycleTelemetry, MovingWheelsGiveOneLogfmtLinePerWindow) {
   for (const char* key : {" window_s=1.0", " moving_s=1.0", " left_front_w=0.87", " right_rear_w=0.87",
                           " left_front_corr=", " left_rear_sat=0.00", " left_front_duty="}) {
     EXPECT_NE(lines.back().find(key), std::string::npos) << key << " в «" << lines.back() << "»";
+  }
+}
+
+// Ток — как в кадре STATUS: VESC и при езде назад шлёт тягу плюсом.
+TEST_F(VescSystemCycleTelemetry, PullingBackwardsIsPositiveCurrent) {
+  activate();
+  const double command = -0.1 / 0.1143;
+  setAll(command);
+  for (int i = 0; i < 60; ++i) cycleWithWheelsAt(command, 5);  // 0,5 А
+  const auto lines = telemetryLines();
+  ASSERT_EQ(lines.size(), 1u);
+  for (const char* key : {" left_front_i=0.50", " right_rear_i=0.50", " left_front_w=0.87"}) {
+    EXPECT_NE(lines[0].find(key), std::string::npos) << key << " в «" << lines[0] << "»";
   }
 }
 
